@@ -1,0 +1,23 @@
+# Sourced by the orchestrate scripts: find and load the project config.
+# The config lives outside the repo (never a machine path in a repo): ~/.config/orchestrate/<project>.env,
+# or the file $ORCH_CONFIG names. <project> is the git root's basename unless ORCH_PROJECT is set.
+orch_load() {
+  # The config: $ORCH_CONFIG if set, else ~/.config/orchestrate/<project>.env where <project> is the main
+  # checkout's basename (git-common-dir is the main .git, so this works from inside a worktree too).
+  local cfg=${ORCH_CONFIG:-} root=""
+  if [ -z "$cfg" ]; then
+    local common; common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { echo "orchestrate: not in a git repo and ORCH_CONFIG is unset" >&2; return 1; }
+    root=$(dirname "$common"); cfg=$HOME/.config/orchestrate/${ORCH_PROJECT:-$(basename "$root")}.env
+  fi
+  [ -r "$cfg" ] || { echo "orchestrate: no config at $cfg (run init.sh in the repo first)" >&2; return 1; }
+  # shellcheck disable=SC1090
+  . "$cfg"
+  : "${ORCH_REPO:=${root:?ORCH_REPO must be set in $cfg}}"; : "${ORCH_WORK:?ORCH_WORK (the scratch/targets root) must be set in $cfg}"
+  : "${ORCH_COORD:=$ORCH_WORK/coord}"; : "${ORCH_TARGETS:=$ORCH_WORK/targets}"
+  : "${ORCH_WORKTREES:=$ORCH_REPO/.claude/worktrees}"; : "${ORCH_BRANCH_PREFIX:=arch/}"
+  : "${ORCH_INTEGRATION_BRANCH:=main}"; : "${ORCH_INTEGRATION_WORKTREE:=$ORCH_REPO}"
+  : "${ORCH_AGENT_SUFFIX:=$(whoami)}"; : "${ORCH_CAP:=2}"
+  : "${ORCH_IMPL_MODEL:=sonnet}"; : "${ORCH_REVIEW_MODEL:=opus}"
+  export ORCH_REPO ORCH_WORK ORCH_COORD ORCH_TARGETS ORCH_WORKTREES ORCH_BRANCH_PREFIX ORCH_INTEGRATION_BRANCH ORCH_INTEGRATION_WORKTREE ORCH_AGENT_SUFFIX ORCH_CAP ORCH_IMPL_MODEL ORCH_REVIEW_MODEL ORCH_GATE ORCH_DEPLOY ORCH_HEAVY_PREFIX ORCH_PROJECT
+  ORCH_PROJECT=${ORCH_PROJECT:-$(basename "$ORCH_REPO")}
+}

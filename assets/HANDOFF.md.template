@@ -1,0 +1,11 @@
+# {{PROJECT}} coordinator handoff
+
+## Standing rules (from the user; each is also in memory)
+-
+
+## Status <date>
+- **Integration head:** <commit>, deployed: yes/no.
+- **Running:** <task> (worktree, branch, base; what it does; what happens on its report).
+- **Queue, in order:** 
+- **Waiting on the user:** 
+- **Where things are:** briefs in coord/, the log in coord/log.md, the backlog project name.
