@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # init.sh [<work dir>]: set a repo up for the orchestrate workflow in one command.
+#   (work dir default: ~/.local/share/orchestrate/<project>; scratch, coord and build targets live there)
 #   1. ~/.config/orchestrate/<project>.env  - the per-machine config (never in the repo); the integration
 #      branch is the remote's default branch, the gate and local checks are guessed from the build files
 #   2. <work>/coord/RULES.md                - the project's own rules, a skeleton to fill with its facts
@@ -11,7 +12,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { echo "init: run inside the repo" >&2; exit 1; }
 root=$(dirname "$common")
 name=${ORCH_PROJECT:-$(basename "$root")}
-work=${1:-$HOME/work/$name}
+work=${1:-${XDG_DATA_HOME:-$HOME/.local/share}/orchestrate/$name}
 cfg=$HOME/.config/orchestrate/$name.env
 
 # The remote's default branch, else the current one.
