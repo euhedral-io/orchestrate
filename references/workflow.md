@@ -21,8 +21,13 @@ Give the diff range, the claims verbatim, the binding rules, and a numbered "loo
 - Memory: every user correction the same day; RULES.md updated so agents get it.
 - Measurements: the numbers go into the repo's docs; raw runs are deleted; no machine path in the repo.
 
+## The rules files
+- `references/agent-rules.md` (this skill): what every agent does in every project: no sub-agents, own worktree, the arbiter, local checks vs the merge gate, waiting by notification, data, the repo, commits, the backlog, the report. Change it here and every project gets it at its next `make-agents.sh`.
+- `<coord>/RULES.md` (one per project, outside the repo): that project's facts only: docs to read, the heavy-command prefix and resources, the exact local checks, the merge gate and its noise, test data, repo rules, the user's architectural model, devices and servers.
+- `references/coordinator-rules.md` (this skill): the coordinator's standing rules with the reasons; SKILL.md lists them in one line each.
+
 ## The env keys (`~/.config/orchestrate/<project>.env`)
-ORCH_PROJECT, ORCH_REPO, ORCH_INTEGRATION_BRANCH, ORCH_INTEGRATION_WORKTREE, ORCH_WORK, ORCH_COORD (default <work>/coord), ORCH_TARGETS (default <work>/targets), ORCH_WORKTREES (default <repo>/.claude/worktrees), ORCH_BRANCH_PREFIX, ORCH_AGENT_SUFFIX, ORCH_CAP, ORCH_IMPL_MODEL, ORCH_REVIEW_MODEL, ORCH_HEAVY_PREFIX, ORCH_GATE, ORCH_DEPLOY.
+ORCH_PROJECT, ORCH_BACKLOG_PROJECT (default ORCH_PROJECT), ORCH_REPO, ORCH_INTEGRATION_BRANCH, ORCH_INTEGRATION_WORKTREE, ORCH_WORK, ORCH_COORD (default <work>/coord), ORCH_TARGETS (default <work>/targets), ORCH_WORKTREES (default <repo>/.claude/worktrees), ORCH_BRANCH_PREFIX, ORCH_AGENT_SUFFIX, ORCH_CAP, ORCH_IMPL_MODEL, ORCH_REVIEW_MODEL, ORCH_LIGHT_MODEL, ORCH_DESIGN_MODEL and their *_EFFORT, ORCH_COMPACT_WINDOW, ORCH_CACHE_TTL, ORCH_AGENT_MCP, ORCH_HEAVY_PREFIX, ORCH_GATE, ORCH_LOCAL_CHECKS, ORCH_DEPLOY. `init.sh` fills the integration branch from the remote's default branch and guesses ORCH_GATE and ORCH_LOCAL_CHECKS from the build files (Cargo, Go, Gradle, npm, Python, make).
 
 ## A worked cycle (from a VR player project)
 1. `new-task.sh host-tier` → worktree, branch `arch/host-tier`, scratch, brief skeleton.

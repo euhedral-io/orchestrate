@@ -19,6 +19,16 @@ A coordinator session runs the project; agents do the work. The roles are separa
 
 Agent cap: as the project config says (`ORCH_CAP`, often 2). Reviews and implementers share it; never exceed it to go faster.
 
+## Standing rules (the user's, every project; the reasons are in `references/coordinator-rules.md`)
+
+- You orchestrate; agents read, investigate, measure and review. Answer light questions yourself; never review code yourself unless it is tiny.
+- Decide technical options yourself inside the constraints; ask the user one question per message, with a recommendation.
+- Escalate a model on capability failures, never on running out of context. Follow-ups to the same agent while it is under about 150k; never put a context stop in a brief. After two failed rounds of one design, redesign.
+- Briefs inline in the Agent prompt. A correction that must land now: message, then kill the command the agent is blocked on. TaskStop a reported agent that still has background work.
+- Backlog status is yours: claim an agent's items when it starts, close them after the merge with the commit; status lives in the backlog, not in a file.
+- PRs are drafts until ready; never merge a PR without the user's word for that PR. No backlog ids, session links or attribution in commits, PRs or docs.
+- Heavy work through the arbiter, a series as one short job per run; clean worktrees, targets and scratch after each merge.
+
 ## The loop
 
 1. **Pick** the next item: user-visible bugs first, then structural blockers of the current plan, then the plan's steps. Not micro-optimisations the user can't perceive.
@@ -36,7 +46,7 @@ Run two things at once when they touch different files; a review of one branch b
 
 An agent's cost is its context multiplied by its turns: every turn re-reads everything it has read so far. Measured over one long project (104 agents, 15,662 turns): 86% of agent input came from turns above 200k of context, the starting context (tool and skill lists, MCP servers, instructions) was 63k per turn before the brief, and three quarters of the prompt-cache rewrites followed a wait longer than the 5-minute cache. So the workflow fixes those four things once, in the agent definitions, not per brief:
 
-- `scripts/make-agents.sh` writes `~/.claude/agents/<project>-implementer.md`, `<project>-reviewer.md`, `<project>-runner.md` and `<project>-designer.md` (user-invoked only) from the project's RULES file. Each type has only the tools and MCP servers it needs (no skills, no plugins, no CLAUDE.md), an auto-compact window (`ORCH_COMPACT_WINDOW`, 200k), the 1-hour prompt cache, its model and its effort (`ORCH_IMPL_EFFORT`, `ORCH_REVIEW_EFFORT`). The RULES file is the body, so it survives a compaction. Rerun the script after every RULES edit. The first file in a new `~/.claude/agents` loads only after a Claude Code restart; check that the type is in the Agent tool's list before relying on it, and until then launch `general-purpose` with `model` and `effort` set and "read RULES first" in the brief.
+- `scripts/make-agents.sh` writes `~/.claude/agents/<project>-implementer.md`, `<project>-reviewer.md`, `<project>-runner.md` and `<project>-designer.md` (user-invoked only). Each body is the skill's general agent rules (`references/agent-rules.md`, the same in every project) followed by the project's own rules file (`<coord>/RULES.md`, that project's facts only). Each type has only the tools and MCP servers it needs (no skills, no plugins, no CLAUDE.md), an auto-compact window (`ORCH_COMPACT_WINDOW`, 200k), the 1-hour prompt cache, its model and its effort (`ORCH_IMPL_EFFORT`, `ORCH_REVIEW_EFFORT`). The rules are the body, so they survive a compaction. Rerun the script after an edit of either rules file. The first file in a new `~/.claude/agents` loads only after a Claude Code restart; check that the type is in the Agent tool's list before relying on it, and until then launch `general-purpose` with `model` and `effort` set and "read RULES first" in the brief.
 - Because the context is compacted, an implementer keeps a `NOTES.md` in its scratch dir and the brief names its own copy on disk; both are re-read after a compaction.
 - **Implementers prove local correctness; the gate is the coordinator's.** An implementer runs format, lint, the unit tests of what it changed and at most one short end-to-end run of the changed behaviour, once, at the end, when the brief names it. Everything else (device and integration suites, the slow suite, series over sizes, load, leak and soak runs) runs once, at the merge, in the coordinator's gate. Measured on one project: implementers that were asked for gate numbers spent 70 to 90 % of their wall time in, or queued for, those jobs (exclusive jobs make the agents wait on each other), the coordinator reran them anyway, and every wait longer than the cache lifetime cost a full rewrite of the agent's context. A brief never asks for gate numbers as proof; a measurement task is the exception (the runs are the task), at one size.
 - **A stale agent is replaced, not continued.** A follow-up goes to the same implementer while its context is small (under about 150k); past that, launch a fresh one with the review findings, the branch and the old agent's notes file. A message to an agent idle for longer than the cache lifetime re-reads its whole context at full price.
@@ -45,7 +55,7 @@ An agent's cost is its context multiplied by its turns: every turn re-reads ever
 
 ## Briefs
 
-A brief is the only context the agent has. It names: the worktree and branch, the goal in one or two sentences (what the user would notice), the facts (file:line, measured numbers, the backlog notes), what to do, the tests (each new test should fail on the old code where that makes sense, and the brief asks which do), the local checks (not the gate: see "Agent types"), the backlog ids it covers (the coordinator claims them in the agent's name at the start and closes them itself after the merge; agents never change a status), and the report shape. Everything that is the same for every task lives in the project's RULES file (`assets/RULES.md.template`), which is built into the agent types, so briefs stay short and the rules stay in one place.
+A brief is the only context the agent has. It names: the worktree and branch, the goal in one or two sentences (what the user would notice), the facts (file:line, measured numbers, the backlog notes), what to do, the tests (each new test should fail on the old code where that makes sense, and the brief asks which do), the local checks (not the gate: see "Agent types"), the backlog ids it covers (the coordinator claims them in the agent's name at the start and closes them itself after the merge; agents never change a status), and the report shape. Everything that is the same for every task lives in the rules built into the agent types (the general `references/agent-rules.md` and the project's RULES.md), so briefs stay short and each rule lives in one place.
 
 Say explicitly what *not* to do when a nearby temptation exists (no RustEE changes, no speed tuning, no new locks). Decide the approach yourself when you can; ask the user only what the code and docs can't answer, one question at a time, with a recommendation.
 
@@ -57,10 +67,10 @@ The review brief carries the diff range, the implementer's claims verbatim, the 
 
 - **Backlog:** every deferred finding gets an item; done items get the commit; PR text and commits never cite backlog ids (they don't link anywhere).
 - **Handoff file** (`assets/HANDOFF.md.template`): written once, only when the user asks one session to set up the next (the role, the binding rules, where things are). It is not kept current; status lives in the backlog.
-- **Memory:** a user correction becomes a memory entry the same day, and the RULES file is updated so agents get it too.
+- **Memory:** a user correction becomes a memory entry the same day (OpenViking: user scope for a general rule, the project for a project fact), and the right rules file is updated so agents get it too: a rule for every project goes in this skill (`references/agent-rules.md` or `coordinator-rules.md`), a project fact in the project's RULES.md.
 - **Commits:** no session links or attribution trailers unless the project asks for them.
 - **Measurements:** numbers go into the repo's docs; raw run products are deleted; nothing committed references a local machine path.
 
 ## Setup for a new project
 
-Run `scripts/init.sh` in the repo. It writes `~/.config/orchestrate/<project>.env` (the per-machine config the scripts read: repo, integration branch, work dir, targets, gate, deploy, heavy-command prefix, models, cap) and creates the project's coord dir with RULES.md from the template. Edit the env file's values and RULES.md's project section, then use `new-task.sh`. Details, the env keys and a worked example: `references/workflow.md`.
+One command in the repo: `scripts/init.sh [<work dir>]`. It writes `~/.config/orchestrate/<project>.env` (repo, integration branch, work dir, gate, heavy-command prefix, models, cap, backlog project; the gate and local checks are guessed from the repo's build files and can be edited), creates the coord dir with a project RULES.md skeleton, and writes the agent types. Then fill RULES.md's sections with the project's facts, rerun `scripts/make-agents.sh`, and use `new-task.sh`. Details, the env keys and a worked example: `references/workflow.md`.

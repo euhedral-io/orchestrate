@@ -1,4 +1,4 @@
-{{PROJECT}}, worktree `{{WORKTREE}}`, branch `{{BRANCH}}` (on {{BASE}}). Agent name `{{AGENT}}`. Scratch: `{{SCRATCH}}`. Build target: `{{TARGET}}`. This brief is also at `{{BRIEF}}`: re-read it and your `NOTES.md` after a context compaction. (Launched as the `{{IMPL_TYPE}}` agent type, which carries the project's rules; as any other type, read `{{RULES}}` first.)
+{{PROJECT}}, worktree `{{WORKTREE}}`, branch `{{BRANCH}}` (on {{BASE}}). Agent name `{{AGENT}}`. Scratch: `{{SCRATCH}}`. Build target: `{{TARGET}}`. This brief is also at `{{BRIEF}}`: re-read it and your `NOTES.md` after a context compaction. (Launched as the `{{IMPL_TYPE}}` agent type, which carries the project's rules; as any other type, read `~/.claude/skills/orchestrate/references/agent-rules.md` and `{{RULES}}` first.)
 
 Do not spawn sub-agents: the cap is small and you are one of the agents; do all work yourself.
 

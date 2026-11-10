@@ -1,20 +1,34 @@
 #!/usr/bin/env bash
-# make-agents.sh: write the project's agent types (implementer, reviewer, runner, designer) from its RULES file.
-#   ~/.claude/agents/<project>-implementer.md and ~/.claude/agents/<project>-reviewer.md
+# make-agents.sh: write the project's agent types (implementer, reviewer, runner, designer):
+#   ~/.claude/agents/<project>-{implementer,reviewer,runner,designer}.md
+# Each body is the skill's general agent rules (references/agent-rules.md, every project) followed by the
+# project's own rules file (<coord>/RULES.md, that project's facts only).
 # The body of an agent file is the agent's whole system prompt, so the rules ride in it: no brief has to
 # say "read RULES first", and the rules survive a context compaction. Each type gets only the tools it
 # needs, a small auto-compact window, the 1-hour prompt cache and its own effort level; that is where a
 # long agent's tokens go (every turn re-reads the whole context).
-# Rerun after every edit of the RULES file. The files hold machine paths: they live under ~/.claude,
+# Rerun after every edit of either rules file. The files hold machine paths: they live under ~/.claude,
 # never in a repo. The first file in a new ~/.claude/agents needs a Claude Code restart to load;
 # later edits are picked up within seconds.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 orch_load
 
-rules=$ORCH_COORD/RULES.md
-[ -r "$rules" ] || { echo "make-agents: no rules file at $rules" >&2; exit 1; }
+project_rules=$ORCH_COORD/RULES.md
+[ -r "$project_rules" ] || { echo "make-agents: no project rules file at $project_rules (run init.sh)" >&2; exit 1; }
+general_rules=$(dirname "$0")/../references/agent-rules.md
+[ -r "$general_rules" ] || { echo "make-agents: no general rules at $general_rules" >&2; exit 1; }
 name=$(printf '%s' "$ORCH_PROJECT" | tr '[:upper:]' '[:lower:]')
+# The rules every agent gets: the skill's general rules (every project), then the project's own facts.
+# Both ride in the system prompt, so they survive a compaction and no brief has to say "read RULES".
+rules_tmp=$(mktemp "${TMPDIR:-/tmp}/orchestrate-rules.XXXXXX"); trap 'rm -f "$rules_tmp"' EXIT
+{
+  sed -n '/^<!-- agent rules start/,$p' "$general_rules" | tail -n +2 |
+    sed -e "s|{{PROJECT}}|$ORCH_PROJECT|g" -e "s|{{CAP}}|$ORCH_CAP|g" -e "s|{{BACKLOG_PROJECT}}|${ORCH_BACKLOG_PROJECT:-$ORCH_PROJECT}|g"
+  printf '\n## %s: the project'"'"'s own rules\n\n' "$ORCH_PROJECT"
+  sed '1{/^# /d}' "$project_rules"
+} > "$rules_tmp"
+rules=$rules_tmp
 out=${ORCH_AGENTS_DIR:-$HOME/.claude/agents}
 window=${ORCH_COMPACT_WINDOW:-200000}
 ttl=${ORCH_CACHE_TTL:-1h}
@@ -49,7 +63,7 @@ You are an implementer on $ORCH_PROJECT. You do one task, alone, in your own git
 - Decide small questions yourself and say what you chose. Stop and report only when the brief cannot be done as written.
 - Your report is the shape the brief asks for, at most 400 words. Detail belongs in the commits and the repo's docs, not in the report.
 
-## The project's rules (every one applies)
+## The rules (every one applies)
 
 $(cat "$rules")
 EOF
@@ -77,7 +91,7 @@ You are a code reviewer on $ORCH_PROJECT. You review one branch from the brief i
 - Scope: user-visible correctness (crashes, hangs, leaks, wrong output, lost work, a dropped guarantee) and the project's binding rules. Not micro-optimisation.
 - Report: the verdict (merge / fix first), then findings ranked HIGH / MEDIUM / LOW, each with file:line, the concrete failing scenario and a fix; say which you confirmed and how. At most 500 words.
 
-## The project's rules (the parts about data, heavy commands, the backlog and the repo apply to you too)
+## The rules (the parts about data, heavy commands, the backlog and the repo apply to you too)
 
 $(cat "$rules")
 EOF
@@ -106,7 +120,7 @@ You do one small, exactly specified job on $ORCH_PROJECT from the brief in your 
 - Send long output to a file in your scratch dir and read only the lines you need. Report numbers copied from the output, with the file they came from; never round or summarise away a failure.
 - Your report is at most 250 words: what you ran or changed, the numbers or the commit, and anything that did not go as the brief said.
 
-## The project's rules (every one applies)
+## The rules (every one applies)
 
 $(cat "$rules")
 EOF
@@ -138,7 +152,7 @@ You are the designer on $ORCH_PROJECT. The user asked for you by name for one de
 - Write the design doc in the repo (your own worktree and branch, named in the brief), in the project's docs style: what the user gets, the structure, the data and control flow, the budgets, the failure and fallback behaviour, and numbered build steps each small enough for one implementer, with what each step's review must check. You write no product code; a short sketch in the doc is fine.
 - Commit and push the doc on your branch. Your report is at most 500 words: the design in plain terms, the decisions that matter, the questions left for the user (one at a time, with a recommendation), and the branch and path of the doc.
 
-## The project's rules (the parts about data, heavy commands, the backlog and the repo apply to you too)
+## The rules (the parts about data, heavy commands, the backlog and the repo apply to you too)
 
 $(cat "$rules")
 EOF
