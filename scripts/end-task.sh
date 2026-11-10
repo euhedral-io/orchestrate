@@ -11,4 +11,14 @@ fi
 for d in "$ORCH_WORK/$task" "$ORCH_TARGETS/$task"; do
   [ -e "$d" ] && { printf '%s  %s\n' "$(du -sh "$d" | cut -f1)" "$d"; rm -rf "$d"; }
 done
-git -C "$ORCH_REPO" worktree prune; echo done
+git -C "$ORCH_REPO" worktree prune
+# The task branch goes too once it is merged into the integration branch (git branch -d refuses otherwise).
+branch=$ORCH_BRANCH_PREFIX$task
+if git -C "$ORCH_REPO" rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
+  if git -C "$ORCH_REPO" merge-base --is-ancestor "$branch" "$ORCH_INTEGRATION_BRANCH"; then
+    git -C "$ORCH_REPO" branch -d "$branch" >/dev/null && echo "deleted merged branch $branch"
+  else
+    echo "kept branch $branch: not merged into $ORCH_INTEGRATION_BRANCH"
+  fi
+fi
+echo done
