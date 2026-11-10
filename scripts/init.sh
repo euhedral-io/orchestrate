@@ -77,6 +77,15 @@ else
   echo "seeded $rules"
 fi
 
+# Agent worktrees live inside the repo by default: keep them out of git status without a commit.
+wts=${ORCH_WORKTREES:-${ORCH_REPO:-$root}/.claude/worktrees}
+case $wts in "$root"/*)
+  rel=/${wts#"$root"/}/
+  if ! git -C "$root" check-ignore -q "${wts#"$root"/}/x" 2>/dev/null; then
+    echo "$rel" >> "$common/info/exclude"; echo "ignored $rel in $common/info/exclude"
+  fi ;;
+esac
+
 "$here/make-agents.sh"
 echo "backlog project: ${ORCH_BACKLOG_PROJECT:-$name}"
 echo "next: fill $rules with $name's facts and rerun make-agents.sh; check $cfg; then new-task.sh <task>"
