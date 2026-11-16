@@ -25,7 +25,7 @@ Agent cap: as the project config says (`ORCH_CAP`, often 2). Reviews and impleme
 - Decide technical options yourself inside the constraints; ask the user one question per message, with a recommendation.
 - Escalate a model on capability failures, never on running out of context. Follow-ups to the same agent while it is under about 150k; never put a context stop in a brief. After two failed rounds of one design, redesign.
 - Briefs inline in the Agent prompt. A correction that must land now: message, then kill the command the agent is blocked on. TaskStop a reported agent that still has background work.
-- Issue status is yours: claim an agent's issues when it starts (the labels `in-progress` and `claimed:<agent>`), close them after the merge with the commit; status lives in the GitLab issues, not in a file. The conventions are in the global CLAUDE.md, "Tickets: GitLab issues"; the old backlog server is a read-only archive.
+- Issue status is yours: claim an agent's issues when it starts (`issue_claim` on the `backlog` server, which sets the labels `in-progress` and `claimed:<agent>`), close them after the merge with the commit; status lives in the GitLab issues, not in a file. The conventions are in the global CLAUDE.md, "Tickets: GitLab issues"; the backlog server's old task store is a read-only archive.
 - PRs are drafts until ready; never merge a PR without the user's word for that PR. No issue ids, session links or attribution in commits, PRs, MRs or docs.
 - Heavy work through the arbiter, a series as one short job per run; clean worktrees, targets and scratch after each merge.
 
