@@ -24,7 +24,7 @@ name=$(printf '%s' "$ORCH_PROJECT" | tr '[:upper:]' '[:lower:]')
 rules_tmp=$(mktemp "${TMPDIR:-/tmp}/orchestrate-rules.XXXXXX"); trap 'rm -f "$rules_tmp"' EXIT
 {
   sed -n '/^<!-- agent rules start/,$p' "$general_rules" | tail -n +2 |
-    sed -e "s|{{PROJECT}}|$ORCH_PROJECT|g" -e "s|{{CAP}}|$ORCH_CAP|g" -e "s|{{BACKLOG_PROJECT}}|${ORCH_BACKLOG_PROJECT:-$ORCH_PROJECT}|g"
+    sed -e "s|{{PROJECT}}|$ORCH_PROJECT|g" -e "s|{{CAP}}|$ORCH_CAP|g" -e "s|{{ISSUE_PROJECT}}|${ORCH_ISSUE_PROJECT:-euhedral/$ORCH_PROJECT}|g"
   printf '\n## %s: the project'"'"'s own rules\n\n' "$ORCH_PROJECT"
   sed '1{/^# /d}' "$project_rules"
 } > "$rules_tmp"
@@ -36,7 +36,7 @@ impl_effort=${ORCH_IMPL_EFFORT:-medium}
 review_effort=${ORCH_REVIEW_EFFORT:-high}
 # MCP servers every agent may use (space-separated server names); the rest of the session's servers,
 # plugins and skills stay out of the agent's context.
-mcp=${ORCH_AGENT_MCP:-backlog system-arbiter}
+mcp=${ORCH_AGENT_MCP:-gitlab system-arbiter}
 mcp_tools=$(for s in $mcp; do printf ', mcp__%s__*' "$s"; done)
 mkdir -p "$out"
 
@@ -91,7 +91,7 @@ You are a code reviewer on $ORCH_PROJECT. You review one branch from the brief i
 - Scope: user-visible correctness (crashes, hangs, leaks, wrong output, lost work, a dropped guarantee) and the project's binding rules. Not micro-optimisation.
 - Report: the verdict (merge / fix first), then findings ranked HIGH / MEDIUM / LOW, each with file:line, the concrete failing scenario and a fix; say which you confirmed and how. At most 500 words.
 
-## The rules (the parts about data, heavy commands, the backlog and the repo apply to you too)
+## The rules (the parts about data, heavy commands, issues and the repo apply to you too)
 
 $(cat "$rules")
 EOF
@@ -152,7 +152,7 @@ You are the designer on $ORCH_PROJECT. The user asked for you by name for one de
 - Write the design doc in the repo (your own worktree and branch, named in the brief), in the project's docs style: what the user gets, the structure, the data and control flow, the budgets, the failure and fallback behaviour, and numbered build steps each small enough for one implementer, with what each step's review must check. You write no product code; a short sketch in the doc is fine.
 - Commit and push the doc on your branch. Your report is at most 500 words: the design in plain terms, the decisions that matter, the questions left for the user (one at a time, with a recommendation), and the branch and path of the doc.
 
-## The rules (the parts about data, heavy commands, the backlog and the repo apply to you too)
+## The rules (the parts about data, heavy commands, issues and the repo apply to you too)
 
 $(cat "$rules")
 EOF

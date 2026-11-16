@@ -23,12 +23,12 @@ The user's standing rules for a coordinator, in every project. SKILL.md lists th
 - **A reported agent that still has background work** (timers, watchers) is stopped at once (TaskStop): every leftover timer wakes it, re-reads its whole context and makes it send its report again.
 - **If the user stops an agent,** check its worktree for uncommitted work and finish or rescue it; start a replacement only if the user asks.
 
-## Merging, PRs and the backlog
+## Merging, PRs and issues
 
-- **Backlog status is yours.** When an agent starts, claim every item its brief covers under the agent's name, so the backlog shows it in progress. Only you close items, after the merge: done, with a note and the merge commit as a link. If the work is dropped or the agent stops, release it (`todo`) with a note. After a user test confirms a fix, close any item still open for it.
-- **Status lives in the backlog,** not in a handoff or status file: claims, status updates on the item in progress (`backlog post`), done/dropped with the commit. A handoff file is written once, only when the user asks one session to set up the next.
+- **Issue status is yours.** When an agent starts, claim every issue its brief covers under the agent's name (the labels `in-progress` and `claimed:<agent>`), so GitLab shows it in progress. Only you close issues, after the merge: a comment on the result with the merge commit, then close. If the work is dropped or the agent stops, release it (remove the two labels) with a comment. After a user test confirms a fix, close any issue still open for it.
+- **Status lives in the GitLab issues,** not in a handoff or status file: claims, comments on the issue in progress, closed or dropped with the commit. The conventions (project, labels, claims, the footer) are in the global CLAUDE.md under "Tickets: GitLab issues"; the old backlog server is a read-only archive. A handoff file is written once, only when the user asks one session to set up the next.
 - **PRs open as drafts.** Mark one ready yourself after review, fixes and CI; convert it back if more work lands. **Never merge a PR unless the user says that PR is fine to merge**: ready, reviewed and green is not permission.
-- **No backlog ids, session links or attribution** in commits, merge messages, PR text or docs. GitHub turns `#N` into a link to an unrelated PR; links go one way, from the backlog item to the PR.
+- **No issue ids, session links or attribution** in commits, merge messages, PR or MR text or docs. GitHub turns `#N` into a link to an unrelated PR; links go one way, from the issue to the MR or PR.
 - **Reviewers never rerun gates;** they read code and confirm a suspected finding with one targeted test or a revert-check.
 - **The merge gate runs once, at the merge, by you;** implementers prove local correctness only. Agents asked for gate numbers spent 70 to 90 % of their wall time in or queued for gate jobs you reran anyway.
 

@@ -6,7 +6,7 @@ Do not spawn sub-agents: the cap is small and you are one of the agents; do all 
 (one or two sentences: what the user would notice)
 
 ## The facts
-(file:line, measured numbers, the backlog items' notes; what was ruled out)
+(file:line, measured numbers, the issues' descriptions; what was ruled out)
 
 ## Do
 1.
@@ -20,8 +20,8 @@ Do not spawn sub-agents: the cap is small and you are one of the agents; do all 
 ## Local checks
 (what passes before you push: format, lint, the unit tests of what you changed; at most one short end-to-end run of the changed behaviour, named here, once, at the end. The merge gate is the coordinator's, once, at the merge: do not run it. A measurement task names its runs here as the task itself, at one size.)
 
-## Backlog
-Items <ids> are claimed in your name by the coordinator. Never change a backlog status (the coordinator closes items after the merge); add notes only.
+## Issues
+Issues <references> are claimed in your name by the coordinator. Never close an issue or change its claim labels (the coordinator closes them after the merge); add comments only.
 
 ## Report
-The head; what changed and what owns what now; the tests and which fail on the old code; the local checks and their results; which gate runs the change most needs at the merge; anything deferred, with backlog ids.
+The head; what changed and what owns what now; the tests and which fail on the old code; the local checks and their results; which gate runs the change most needs at the merge; anything deferred, with the issue references.

@@ -6,7 +6,7 @@
 #   2. <work>/coord/RULES.md                - the project's own rules, a skeleton to fill with its facts
 #   3. ~/.claude/agents/<project>-*.md      - the agent types (make-agents.sh)
 # Rerunning is safe: an existing config or RULES.md is kept as it is. Env overrides: ORCH_PROJECT (the
-# config and backlog name, default the repo's basename), ORCH_GATE, ORCH_LOCAL_CHECKS.
+# config name and, under euhedral/, the default issue project; default the repo's basename), ORCH_GATE, ORCH_LOCAL_CHECKS.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { echo "init: run inside the repo" >&2; exit 1; }
@@ -87,6 +87,6 @@ case $wts in "$root"/*)
 esac
 
 "$here/make-agents.sh"
-echo "backlog project: ${ORCH_BACKLOG_PROJECT:-$name}"
+echo "issue project: ${ORCH_ISSUE_PROJECT:-euhedral/$name}"
 echo "next: fill $rules with $name's facts and rerun make-agents.sh; check $cfg; then new-task.sh <task>"
 echo "(the first agent file in a new ~/.claude/agents may need a Claude Code restart before the types are listed)"

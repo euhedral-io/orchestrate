@@ -7,27 +7,27 @@ The coordinator holds the whole picture (the user's rules, the plan, what is run
 User-visible first: crashes, hangs, leaks, wasted memory, wrong output, stutter, failed seeks/switches, settings that don't apply. Then structural blockers of the plan the user chose. Then the plan's steps. Micro-optimisations the user cannot perceive are not work; a gate that fails on noise is noise to fix, not a hunt to run.
 
 ## The brief
-Write it as the only context the agent has. Point at the project's RULES file for the invariants; keep the brief to the task: goal, facts (file:line, numbers), do, don't, tests, local checks, backlog, report. Ask an implementer for local correctness only (format, lint, the unit tests of what it changed, at most one short end-to-end run); the full gate is yours, once, at the merge. Decide the approach yourself when the code and docs answer it; ask the user one question at a time with a recommendation when only they can answer (design intent, their own tools).
+Write it as the only context the agent has. Point at the project's RULES file for the invariants; keep the brief to the task: goal, facts (file:line, numbers), do, don't, tests, local checks, issues, report. Ask an implementer for local correctness only (format, lint, the unit tests of what it changed, at most one short end-to-end run); the full gate is yours, once, at the merge. Decide the approach yourself when the code and docs answer it; ask the user one question at a time with a recommendation when only they can answer (design intent, their own tools).
 
 ## The review
-Give the diff range, the claims verbatim, the binding rules, and a numbered "look for" list aimed at where a change could hurt a user. Reviewers read code and confirm by a targeted test or a revert-check. They never rerun the implementer's gates, never touch the implementer's worktree, never push. HIGH/MED go back to the implementer as a follow-up; a small fix needs no re-review; LOW goes to the backlog unless the same follow-up can take it.
+Give the diff range, the claims verbatim, the binding rules, and a numbered "look for" list aimed at where a change could hurt a user. Reviewers read code and confirm by a targeted test or a revert-check. They never rerun the implementer's gates, never touch the implementer's worktree, never push. HIGH/MED go back to the implementer as a follow-up; a small fix needs no re-review; LOW becomes an issue unless the same follow-up can take it.
 
 ## Merging and deploying
 `git merge --no-ff` into the integration branch with a message that says what changed for the user, not which branch. Run the full gate yourself (lint, the touched crates' tests, and the device, parity, load and leak runs the change calls for; no implementer has run them), send a failure back to the same implementer, push with retries, and deploy once per batch of merges or before a hardware run. Resolve doc conflicts yourself; code conflicts go back to the implementer.
 
 ## Bookkeeping
-- Backlog: findings deferred as items with file:line, scenario and fix; done items get the commit; never cite ids in commits or PRs.
-- Status: in the backlog (claims, notes on the item in progress, done/dropped with the commit). A handoff file is written once, when the user asks a session to set up its successor; it is not updated after that.
+- Issues: findings deferred as GitLab issues with file:line, scenario and fix; closed issues get the commit; never cite ids in commits, MRs or PRs.
+- Status: in the GitLab issues (claims, comments on the issue in progress, closed or dropped with the commit). A handoff file is written once, when the user asks a session to set up its successor; it is not updated after that.
 - Memory: every user correction the same day; RULES.md updated so agents get it.
 - Measurements: the numbers go into the repo's docs; raw runs are deleted; no machine path in the repo.
 
 ## The rules files
-- `references/agent-rules.md` (this skill): what every agent does in every project: no sub-agents, own worktree, the arbiter, local checks vs the merge gate, waiting by notification, data, the repo, commits, the backlog, the report. Change it here and every project gets it at its next `make-agents.sh`.
+- `references/agent-rules.md` (this skill): what every agent does in every project: no sub-agents, own worktree, the arbiter, local checks vs the merge gate, waiting by notification, data, the repo, commits, issues, the report. Change it here and every project gets it at its next `make-agents.sh`.
 - `<coord>/RULES.md` (one per project, outside the repo): that project's facts only: docs to read, the heavy-command prefix and resources, the exact local checks, the merge gate and its noise, test data, repo rules, the user's architectural model, devices and servers.
 - `references/coordinator-rules.md` (this skill): the coordinator's standing rules with the reasons; SKILL.md lists them in one line each.
 
 ## The env keys (`~/.config/orchestrate/<project>.env`)
-ORCH_PROJECT, ORCH_BACKLOG_PROJECT (default ORCH_PROJECT), ORCH_REPO, ORCH_INTEGRATION_BRANCH, ORCH_INTEGRATION_WORKTREE, ORCH_WORK, ORCH_COORD (default <work>/coord), ORCH_TARGETS (default <work>/targets), ORCH_WORKTREES (default <repo>/.claude/worktrees), ORCH_BRANCH_PREFIX, ORCH_AGENT_SUFFIX, ORCH_CAP, ORCH_IMPL_MODEL, ORCH_REVIEW_MODEL, ORCH_LIGHT_MODEL, ORCH_DESIGN_MODEL and their *_EFFORT, ORCH_COMPACT_WINDOW, ORCH_CACHE_TTL, ORCH_AGENT_MCP, ORCH_HEAVY_PREFIX, ORCH_GATE, ORCH_LOCAL_CHECKS, ORCH_DEPLOY. `init.sh` fills the integration branch from the remote's default branch and guesses ORCH_GATE and ORCH_LOCAL_CHECKS from the build files (Cargo, Go, Gradle, npm, Python, make).
+ORCH_PROJECT, ORCH_ISSUE_PROJECT (the GitLab project of its issues, default euhedral/ORCH_PROJECT), ORCH_REPO, ORCH_INTEGRATION_BRANCH, ORCH_INTEGRATION_WORKTREE, ORCH_WORK, ORCH_COORD (default <work>/coord), ORCH_TARGETS (default <work>/targets), ORCH_WORKTREES (default <repo>/.claude/worktrees), ORCH_BRANCH_PREFIX, ORCH_AGENT_SUFFIX, ORCH_CAP, ORCH_IMPL_MODEL, ORCH_REVIEW_MODEL, ORCH_LIGHT_MODEL, ORCH_DESIGN_MODEL and their *_EFFORT, ORCH_COMPACT_WINDOW, ORCH_CACHE_TTL, ORCH_AGENT_MCP, ORCH_HEAVY_PREFIX, ORCH_GATE, ORCH_LOCAL_CHECKS, ORCH_DEPLOY. `init.sh` fills the integration branch from the remote's default branch and guesses ORCH_GATE and ORCH_LOCAL_CHECKS from the build files (Cargo, Go, Gradle, npm, Python, make).
 
 ## A worked cycle (from a VR player project)
 1. `new-task.sh host-tier` → worktree, branch `arch/host-tier`, scratch, brief skeleton.
