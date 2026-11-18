@@ -38,7 +38,7 @@ Agent cap: as the project config says (`ORCH_CAP`, often 2). Reviews and impleme
 5. **On the review:** HIGH/MED go back to the implementer as a follow-up (no re-review for small fixes); LOW to an issue or the same follow-up; "fit to merge" means merge.
 6. **Merge** into the integration branch with `--no-ff`, run the project's full gate yourself (lint, the touched crates' tests, and every device, parity, load and leak run the change calls for: this is the only place those run), send a failure back to the same implementer, push with retries, and deploy once per batch of merges (`ORCH_DEPLOY`), not after each.
 7. **Record:** the issues (closed, or dropped, with the commit; a comment on the issue for what is running and what comes next; deferred findings added), and memory for any rule the user stated. No separate status file: a second record goes stale and nobody else can see it.
-8. **Tear down:** `scripts/end-task.sh <task>` removes the worktree, scratch and every build target the task left (its own, `<task>-*` ones, and cargo targets inside its scratch) once merged or parked.
+8. **Tear down:** `scripts/end-task.sh <task>` removes the worktree, scratch and every build target the task left (its own, `<task>-*` ones, and cargo targets inside its scratch) once merged or parked. It also sweeps old targets: any target under ORCH_TARGETS, and any cargo target in a scratch dir under ORCH_SCRATCH, whose name belongs to no live worktree and that was not written in the last hour.
 
 Run two things at once when they touch different files; a review of one branch beside the implementation of another is the common pairing.
 

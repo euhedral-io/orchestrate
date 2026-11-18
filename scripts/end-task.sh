@@ -23,7 +23,29 @@ done
 if [ -n "${ORCH_SCRATCH:-}" ]; then
   for s in "$ORCH_SCRATCH/$task" "$ORCH_SCRATCH/$task-review" "$ORCH_SCRATCH/review-$task"; do
     [ -d "$s" ] || continue
-    find "$s" -name CACHEDIR.TAG -printf '%h\n' | sort -u | while read -r t; do [ -e "$t" ] && gone "$t"; done
+    { find "$s" -name CACHEDIR.TAG -printf '%h\n' 2>/dev/null || true; } | sort -u | while read -r t; do [ -e "$t" ] && gone "$t"; done
+  done
+fi
+# Old build targets from earlier tasks accumulate (reviews, gates, tasks ended by hand). Every target under
+# ORCH_TARGETS whose name belongs to no live task (worktree) goes too, as does every cargo target in a scratch
+# directory under ORCH_SCRATCH whose name belongs to no live task. The integration worktree's target ("next") is live.
+# A target written in the last hour is kept: a gate or comparison may still be running from it.
+recent() { [ -n "$(find "$1" -maxdepth 3 -mmin -60 -print -quit 2>/dev/null)" ]; }
+for d in "$ORCH_TARGETS"/*; do
+  [ -d "$d" ] || continue; n=$(basename "$d")
+  { live "$n" || live "${n#review-}"; } && continue
+  if recent "$d"; then echo "kept $d: written in the last hour"; continue; fi
+  gone "$d"
+done
+if [ -n "${ORCH_SCRATCH:-}" ] && [ -d "$ORCH_SCRATCH" ]; then
+  for s in "$ORCH_SCRATCH"/*/; do
+    s=${s%/}; n=$(basename "$s"); b=${n#review-}; b=${b%-review}
+    [ "$s" = "$ORCH_TARGETS" ] && continue
+    { live "$n" || live "$b"; } && continue
+    # Only cargo targets (they hold .rustc_info.json); other caches stay.
+    { find "$s" -maxdepth 4 -name .rustc_info.json -printf '%h\n' 2>/dev/null || true; } | sort -u | while read -r t; do
+      if recent "$t"; then echo "kept $t: written in the last hour"; else gone "$t"; fi
+    done
   done
 fi
 git -C "$ORCH_REPO" worktree prune
