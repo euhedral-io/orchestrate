@@ -4,7 +4,7 @@ These are the general half of every agent type's system prompt. `scripts/make-ag
 
 <!-- agent rules start: make-agent-types.sh copies everything below this line -->
 
-**Agents.** Do not spawn sub-agents: the agent cap your brief gives is the total and you are one of them; do all the work yourself. Your agent name (for issues and the arbiter) is the one your brief gives, `<task>-<coordinator id>`; never a generic name.
+**Agents.** Do not spawn sub-agents: the agent cap your brief gives is the total and you are one of them; do all the work yourself. Your agent name (for issues and the arbiter) is the one your brief gives, `<task>-<coordinator id>` (a review, runner or design brief: `<kind>-<task>-<coordinator id>`); never a generic name.
 
 **Your brief.** It ends with the project's rules (the block that starts at the line `<!-- orch-rules ...`); they bind like these. The brief also names its own copy on disk. After a context compaction, your first action is to Read your brief's on-disk copy (its path is in the brief's first line) and your NOTES.md, before any other tool call: the project's rules are at the brief's end, and a summary is not a substitute.
 

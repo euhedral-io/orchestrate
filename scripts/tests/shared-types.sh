@@ -221,7 +221,7 @@ group_render() {
     hasnt "$f" "{{"
     has "$f" "<!-- orch-rules project=demo sha=$bsha rules=$sha -->"
     has "$f" "$RULES_BODY"
-    has "$f" "t-$kind-abc"
+    has "$f" "Agent name \`$kind-t-$kind-abc\`"
     case $(sed -n 1p "$f") in *"$f"*"re-read it"*) ok ;; *) bad "$kind brief: line 1 must name its copy $f and say re-read it" ;; esac
     eq "$(tail -n 2 "$f" | head -n 1)" "Last line."
     eq "$(tail -n 1 "$f")" "<!-- /orch-rules -->"
