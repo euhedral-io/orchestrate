@@ -621,6 +621,18 @@ g_open() {
   sc; start; stop
   run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; expect_rc 1; expect_in err "nothing was created"
 
+  case_ "pr-open: a command that fails under set -e is exit 1 before the create request and exit 6 after it, never its own code"
+  sc; start
+  EXTRA_ENV=('JQ_FAIL_ON={head: $h'); run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 1; expect_in err "pr-open: stopped by a command that failed (exit 5)"; expect_count '^POST ' 0; stop
+  # a tr that fails on empty input: the base URL goes through it first, the empty X-Total-Count of the create answer then
+  mkdir -p "$W/bin9"
+  printf '#!/bin/bash -p\nin=$(cat; printf x); in=${in%%x}\n[ -n "$in" ] || exit 9\nprintf "%%s" "$in" | "%s" "$@"\n' "$(type -P tr)" >"$W/bin9/tr"; chmod +x "$W/bin9/tr"
+  sc; start
+  EXTRA_ENV=(PATH="$W/bin9:$W/bin:$PATH0"); run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 6; expect_in err "pr-open: stopped by a command that failed (exit 9)"; expect_count '^POST /api/v1/repos/o/r/pulls ' 1; expect_not_in out "http"
+  fin
+
   case_ "pr-open: HTTP errors, usage errors"
   sc '.fail=[{match:"POST /repos/o/r/pulls",code:422,message:"head branch does not exist"}]'; start
   run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"
@@ -765,6 +777,13 @@ g_wait() {
   rm -f "$W/cnt"; sc; start
   EXTRA_ENV=(PATH="$W/bin5:$W/bin:$PATH0"); run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 150; EXTRA_ENV=(X_UNUSED=1)
   expect_rc 0; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 1
+  fin
+
+  case_ "pr-wait: a command that fails under set -e is exit 5 (an error, never a verdict), never its own code"
+  mkdir -p "$W/bin10"; printf '#!/bin/bash -p\nexit 3\n' >"$W/bin10/sleep"; chmod +x "$W/bin10/sleep"
+  sc '.statuses=[{id:1,context:$ctx,status:"pending"}]'; start
+  EXTRA_ENV=(PATH="$W/bin10:$W/bin:$PATH0"); run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 100000; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 5; expect_in err "pr-wait: stopped by a command that failed (exit 3)"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 1
   fin
 
   case_ "pr-wait: a red context is exit 1 and an error is exit 5: the codes differ"
@@ -1607,6 +1626,14 @@ g_joblog() {
   run job-log o/r 5 --out "$out"; expect_rc 0
   cmp -s <(printf 'a\0b\nlast line without newline') "$out/5-docs.log" && ok || bad "the log differs: $(od -c "$out/5-docs.log" | head -3)"
   [ -z "$(find "$out" -name '*.part')" ] && ok || bad "a .part file is left"
+  fin
+
+  case_ "job-log: a command that fails under set -e is exit 1, never its own code; the log is written and no .part file is left"
+  mkdir -p "$W/bin11"; printf '#!/bin/bash -p\nexit 7\n' >"$W/bin11/tail"; chmod +x "$W/bin11/tail"
+  jsc '.jobs["5"]=[{id:12,name:"docs",conclusion:"failure"}]'; start; rm -rf "$out"
+  EXTRA_ENV=(PATH="$W/bin11:$W/bin:$PATH0"); run job-log o/r 5 --out "$out"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 1; expect_in err "job-log: stopped by a command that failed (exit 7)"
+  [ -f "$out/5-docs.log" ] && ok || bad "the log was not written"; [ -z "$(find "$out" -name '*.part')" ] && ok || bad "a .part file is left"
   fin
 
   case_ "job-log: a run id from the API that is no number is refused"

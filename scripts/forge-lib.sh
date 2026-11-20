@@ -49,10 +49,11 @@ forge_exit() { _FORGE_DONE=1; exit "$1"; }
 # Any other exit with a code that is not 0 (a command that failed under set -e, a jq that could not run) would
 # leave the command's own code, which the table may give another meaning. It becomes FORGE_FAIL_CODE (1;
 # pr-merge sets 6 once a merge request was sent, pr-open once the create request was sent, pr-wait 5) with a
-# line that says so. forge_on_exit is the EXIT trap of every script; job-log calls it from its own.
+# line that says so. forge_on_exit [CODE] is the EXIT trap of every script (CODE: the exit code, default $?);
+# job-log calls it from its own with the code.
 _FORGE_DONE=0 FORGE_FAIL_CODE=1
 forge_on_exit() {
-  local rc=$?
+  local rc=${1:-$?}
   if [ "$rc" != 0 ] && [ "$_FORGE_DONE" = 0 ]; then
     _FORGE_DONE=1
     echo "$PROG: stopped by a command that failed (exit $rc)" >&2

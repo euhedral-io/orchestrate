@@ -148,7 +148,7 @@ mkdir -p "$out"
 written=0
 part=""
 # remove a .part left by an exit during a download, then map the exit code as forge-lib.sh does
-on_exit() { local rc=$?; [ -z "$part" ] || rm -f -- "$part"; (exit "$rc"); forge_on_exit; }
+on_exit() { local rc=$?; [ -z "$part" ] || rm -f -- "$part" || true; forge_on_exit "$rc"; }
 trap on_exit EXIT
 trap 'forge_exit 130' INT
 trap 'forge_exit 143' TERM
