@@ -8,14 +8,15 @@
 #   - finds the base URL: FORGE_URL, else the first line of ~/.config/forge/url; no URL: exit 2;
 #   - reads the token: key GITEA_AGENTS_TOKEN of ~/gitea/.env. FORGE_ENV_FILE replaces that path and
 #     exists for the tests only. The file must be a regular file owned by you with mode 0600 or 0400;
-#   - checks that jq and curl are on PATH and that curl is 7.84 or newer (exit 2 otherwise);
+#   - checks that jq and curl are on PATH and that curl is 7.84 or newer (exit 2 otherwise). A jq in a mise
+#     shims directory does not count: the shim starts mise, which cannot run without the real HOME;
 #   - sends the token only in a header curl reads from a process substitution, so it is never in an
 #     argument list, and never prints it; no variable of this file is exported;
 #   - runs curl with -q as its first argument (no ~/.curlrc, $CURL_HOME or XDG curlrc: a "-v" or "--trace"
 #     there would print the Authorization header) and with --noproxy '*' (the forge is local; a proxy from
 #     the environment must never see the token). This wrapper is the only place that calls curl;
-#   - calls curl as "command curl" and defines jq as a function that runs "command jq" with HOME set to a
-#     directory that does not exist, so jq loads no ~/.jq;
+#   - calls curl as "command curl" and defines jq as a function that runs the jq binary found at start, by
+#     its path, with HOME set to a directory that does not exist, so jq loads no ~/.jq;
 #   - api / api_ok / get_all: one call, one paged list. A failed call prints the HTTP status and the
 #     reply's message field (never headers) and exits 1. API_TOTAL is the reply's X-Total-Count header ("" when
 #     there is none);
@@ -28,19 +29,19 @@ unset -v FUNCNEST BASH_COMPAT; set +o posix
 case $- in *p*) ;; *) echo "${PROG:-forge}: must run under /bin/bash -p" >&2; exit 2 ;; esac
 case $- in *x*) echo "${PROG:-forge}: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
 umask 077
-# jq is called through command, like curl; HOME=/nonexistent keeps a ~/.jq (definitions jq adds to every
-# program) out of every check
-jq() { HOME=/nonexistent command jq "$@"; }
+# jq is called by the path forge_init found (through command, like curl); HOME=/nonexistent keeps a ~/.jq
+# (definitions jq adds to every program) out of every check
+jq() { HOME=/nonexistent command "${_FORGE_JQ:-jq}" "$@"; }
 
 # A variable that arrives in the caller's environment keeps its export attribute when the script assigns
 # it, and would then reach every child process. Drop the attribute from everything this file sets, before
 # the first assignment. The token has a script-private name, so a caller's TOKEN is never involved.
 set +a   # "bash -p -a pr-merge" would export every assignment below
-export -n _FORGE_DONE FORGE_FAIL_CODE FORGE_DIE_NOTE PROG API_RC API_CODE API_BODY API_TOTAL API _FORGE_TOKEN LIMIT MAX_PAGES STATUS_READS STATUS_PAUSE STATUSES STATUS_ERR
+export -n _FORGE_DONE FORGE_FAIL_CODE FORGE_DIE_NOTE PROG API_RC API_CODE API_BODY API_TOTAL API _FORGE_TOKEN _FORGE_JQ LIMIT MAX_PAGES STATUS_READS STATUS_PAUSE STATUSES STATUS_ERR
 LIMIT=50        # Gitea caps a page at 50 by default; a lower server cap is safe because paging runs to an empty page
 MAX_PAGES=500
 STATUS_READS=3 STATUS_PAUSE=2   # reads of a commit's statuses before a count that does not add up is refused, seconds between them
-API_RC=0 API_CODE="" API_BODY="" API_TOTAL="" API="" _FORGE_TOKEN=""
+API_RC=0 API_CODE="" API_BODY="" API_TOTAL="" API="" _FORGE_TOKEN="" _FORGE_JQ=""
 
 # die CODE MESSAGE...: print the message and exit with CODE. forge_exit CODE: exit with CODE. Every exit the
 # scripts mean to take goes through one of the two. FORGE_DIE_NOTE, when not empty, is added to the message of
@@ -131,9 +132,12 @@ is_loopback_host() {
 }
 
 forge_init() {
-  local base="" f mode key=GITEA_AGENTS_TOKEN tf scheme auth v
-  # type -P looks at PATH only (jq is also the name of the function above)
-  type -P jq >/dev/null || die 2 "jq not found on PATH"
+  local base="" f mode key=GITEA_AGENTS_TOKEN tf scheme auth v c
+  # type -aP looks at PATH only (jq is also the name of the function above). The first jq that is not a mise
+  # shim is taken: a shim starts mise, which refuses its config when HOME is not the real one
+  _FORGE_JQ=""
+  while IFS= read -r c; do case $c in */mise/shims/*) ;; *) _FORGE_JQ=$c; break ;; esac; done < <(type -aP jq)
+  [ -n "$_FORGE_JQ" ] || die 2 "jq not found on PATH (a mise shim does not count)"
   type -P curl >/dev/null || die 2 "curl not found on PATH"
   base=${FORGE_URL-}
   if [ -z "$base" ]; then
