@@ -7,20 +7,27 @@ block on reading it instead of sleeping. Every request is logged as
 "METHOD PATH[?QUERY] body=<compact JSON or -> auth=ok|bad"; the Authorization header is never logged.
 
 The scenario (JSON) holds:
-  user              login answered by GET /user (default "agents")
+  user              login answered by GET /user (default "agents"); user_raw: the whole reply object instead
+  repo              {default_branch} answered by GET /repos/o/r (missing: 404)
+  branches          {"<name>": {protected}} answered by GET /repos/o/r/branches/<name> (missing: 404)
   prs               {"<n>": {title, state, merged, draft, labels:[{name}], head_sha, head_seq:[sha,..],
-                    head_ref, base_ref, html_url}}  head_seq: one entry is used per read of the PR, the
+                    head_ref, base_ref, html_url, mergeable, head_repo}}  head_seq: one entry is used per read of the PR, the
                     last one repeats
   issue_labels      {"<n>": [{name}]}   (GET /issues/<n>/labels; missing: 404)
   labels            [{id,name}]         (GET /repos/../labels, paged)
-  statuses          [{id,context,status}] or statuses_seq: [[..],[..]] (one entry per first-page read)
+  statuses          [{id,context,status}] or statuses_seq: [[..],[..]] (one entry per first-page read); they
+                    belong to every head sha of the PRs; statuses_by_sha {"<sha>": [..]} replaces that. A
+                    request for any other ref is a 404, as for a commit that does not exist.
   runs              [{id,head_sha,..}]  jobs {"<run>": [{id,name,conclusion}]}  logs {"<job>": "text"}
-  merge_replies     [[code, message(, "raw")], ..] consumed in order, the last repeats (default [[200, ""]])
+  merge_replies     [[code, message(, "raw")], ..] consumed in order, the last repeats (default [[200, ""]]);
+                    code 0 closes the connection without an answer (message "applied": the merge happened first)
+                    The stub checks head_commit_id against the PR's current head (409 "head out of date") and
+                    answers 405 for a title with a work-in-progress prefix, as Gitea does.
   merge_no_effect   true: a 200 merge leaves the PR unmerged
   fail              [{match: regex over "METHOD /path", code, message}]  forced error replies
   cap               page size cap (default 50)
 """
-import json, os, re, sys, urllib.parse
+import json, os, re, socket, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 scn_path, portfile, logfile = sys.argv[1:4]
@@ -31,6 +38,27 @@ S.setdefault("user", "agents")
 S.setdefault("merge_replies", [[200, ""]])
 state = {"merge_i": 0, "status_i": 0, "pr_reads": {}, "next_pr": 100}
 V = "/api/v1"
+
+
+WIP = ("WIP:", "[WIP]", "DRAFT:", "[DRAFT]")
+
+
+def has_wip(title):
+    return any(title.upper().startswith(x) for x in WIP)
+
+
+def head_shas():
+    out = set()
+    for pr in S["prs"].values():
+        out.add(pr.get("head_sha", "a" * 40))
+        out.update(pr.get("head_seq") or [])
+    return out
+
+
+def cur_head(n):
+    pr = S["prs"][n]
+    seq = pr.get("head_seq") or [pr.get("head_sha", "a" * 40)]
+    return seq[min(state["pr_reads"].get(n, 0), len(seq) - 1)]
 
 
 def page(items, q):
@@ -61,11 +89,13 @@ class H(BaseHTTPRequestHandler):
         state["pr_reads"][n] = i + 1
         sha = seq[min(i, len(seq) - 1)]
         return {"number": int(n), "title": pr.get("title", "t"), "state": pr.get("state", "open"),
-                "merged": pr.get("merged", False), "draft": pr.get("draft", False),
+                "merged": pr.get("merged", False), "draft": pr.get("draft", False) or has_wip(pr.get("title", "t")),
+                "mergeable": pr.get("mergeable", True),
                 "labels": pr.get("labels", []), "html_url": pr.get("html_url", "http://x/pulls/" + n),
                 "merge_commit_sha": pr.get("merge_commit_sha"),
-                "head": {"sha": sha, "ref": pr.get("head_ref", "feat")},
-                "base": {"ref": pr.get("base_ref", "main")}}
+                "head": {"sha": sha, "ref": pr.get("head_ref", "feat"),
+                         "repo": ({"full_name": pr.get("head_repo", "o/r")} if pr.get("head_repo", "o/r") else None)},
+                "base": {"ref": pr.get("base_ref", "main"), "repo": {"full_name": "o/r"}}}
 
     def go(self, method):
         u = urllib.parse.urlparse(self.path)
@@ -84,7 +114,12 @@ class H(BaseHTTPRequestHandler):
             if re.search(fl["match"], method + " " + path):
                 return self.send(fl["code"], {"message": fl.get("message", "forced failure")})
         if method == "GET" and path == "/user":
-            return self.send(200, {"login": S["user"]})
+            return self.send(200, S["user_raw"] if "user_raw" in S else {"login": S["user"]})
+        m = re.match(r"^/repos/([^/]+)/([^/]+)$", path)
+        if m and method == "GET":
+            if "repo" not in S:
+                return self.send(404, {"message": "repository does not exist"})
+            return self.send(200, S["repo"])
         m = re.match(r"^/repos/([^/]+)/([^/]+)(/.*)$", path)
         if not m:
             return self.send(404, {"message": "not found"})
@@ -99,11 +134,31 @@ class H(BaseHTTPRequestHandler):
             if r.group(1) not in S["prs"]:
                 return self.send(404, {"message": "pull request does not exist"})
             return self.send(200, self.pr_json(r.group(1)))
+        r = re.match(r"^/branches/(.+)$", rest)
+        if method == "GET" and r:
+            br = S.get("branches", {}).get(urllib.parse.unquote(r.group(1)))
+            if br is None:
+                return self.send(404, {"message": "branch does not exist"})
+            return self.send(200, dict(br, name=urllib.parse.unquote(r.group(1))))
         r = re.match(r"^/pulls/(\d+)/merge$", rest)
         if method == "POST" and r:
+            if r.group(1) in S["prs"]:
+                pr = S["prs"][r.group(1)]
+                if data and data.get("head_commit_id") and data["head_commit_id"] != cur_head(r.group(1)):
+                    return self.send(409, {"message": "head out of date"})
+                if has_wip(pr.get("title", "t")):
+                    return self.send(405, {"message": "Pull request is a work in progress"})
             reps = S["merge_replies"]
             rep = reps[min(state["merge_i"], len(reps) - 1)]
             code, msg = rep[0], rep[1]
+            if code == 0:  # no answer at all: drop the connection (after applying the merge when asked)
+                state["merge_i"] += 1
+                if msg == "applied":
+                    pr = S["prs"][r.group(1)]
+                    pr["merged"] = True; pr["state"] = "closed"; pr["merge_commit_sha"] = "c" * 40
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
             if len(rep) > 2:  # a third entry: send the message as plain text, not JSON
                 state["merge_i"] += 1
                 return self.send(code, text=msg)
@@ -119,6 +174,13 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, S["issue_labels"][r.group(1)])
         r = re.match(r"^/commits/([^/]+)/statuses$", rest)
         if method == "GET" and r:
+            ref = urllib.parse.unquote(r.group(1))
+            if "statuses_by_sha" in S:
+                if ref not in S["statuses_by_sha"]:
+                    return self.send(404, {"message": "commit does not exist"})
+                return self.send(200, page(S["statuses_by_sha"][ref], q))
+            if ref not in head_shas():
+                return self.send(404, {"message": "commit does not exist"})
             if "statuses_seq" in S:
                 seq = S["statuses_seq"]
                 if q.get("page", ["1"])[0] == "1":

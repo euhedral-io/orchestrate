@@ -109,16 +109,21 @@ g_lib() {
   RC=0; env -u SHELLOPTS HOME="$W/home" FORGE_URL="ftp://x" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
   expect_rc 2; expect_in err "http://"
 
-  case_ "xtrace is refused (bash -x and SHELLOPTS), before any request"
+  case_ "xtrace is refused (bash -x and SHELLOPTS) with valid arguments, before any request or token read"
   sc; start
+  local -A xargs=([pr-open]="o/r --head feat --base main --title Add_thing_(#12) --body-file $W/body"
+    [pr-wait]="o/r 7 --sha ${SHA:0:7} --context x" [pr-merge]="o/r 7 --sha $SHA --message-file $W/msg --no-checks"
+    [job-log]="o/r 5 --out $W/xt-out")
   for s in pr-open pr-wait pr-merge job-log; do
-    RC=0; env -u SHELLOPTS HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 bash -x "$SCRIPTS/$s" o/r 7 >"$W/out" 2>"$W/err" || RC=$?
-    expect_rc 2; expect_in err "xtrace"
-    RC=0; env SHELLOPTS=xtrace HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" "$SCRIPTS/$s" o/r 7 >"$W/out" 2>"$W/err" || RC=$?
-    expect_rc 2; expect_in err "xtrace"
-    expect_not_in err "$TOKEN"
+    # shellcheck disable=SC2086  # the argument strings hold no spaces inside a value
+    RC=0; env -u SHELLOPTS HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 bash -x "$SCRIPTS/$s" ${xargs[$s]} >"$W/out" 2>"$W/err" || RC=$?
+    expect_rc 2; expect_in err "xtrace"; expect_token_nowhere
+    # shellcheck disable=SC2086
+    RC=0; env SHELLOPTS=xtrace HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/$s" ${xargs[$s]} >"$W/out" 2>"$W/err" || RC=$?
+    expect_rc 2; expect_in err "xtrace"; expect_token_nowhere
   done
-  expect_no_request; fin
+  [ ! -e "$W/xt-out" ] && ok || bad "job-log made its directory"
+  expect_no_request; stop
 
   case_ "token file: mode, missing, symlink, owner-only, missing key"
   sc; start
@@ -349,6 +354,20 @@ g_wait() {
   expect_count "statuses\\?page=3" 1
   fin
 
+  case_ "pr-wait reads the statuses of the full head sha, not of the prefix or the branch name"
+  sc ".statuses_by_sha={\"$SHA\":[{id:1,context:\"$A\",status:\"success\"}],feat:[{id:1,context:\"$A\",status:\"failure\"}],\"$s7\":[]}"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 0
+  expect_count '^GET /api/v1/repos/o/r/commits/'"$SHA"'/statuses' 2
+  expect_count '/commits/(feat|main|'"$s7"')/' 0
+  fin
+
+  case_ "the stub refuses statuses of a ref it does not know (the pins above rest on it)"
+  sc; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 0
+  RC=0; curl -s -o /dev/null -w '%{http_code}' -H "Authorization: token $TOKEN" "http://127.0.0.1:$PORT/api/v1/repos/o/r/commits/feat/statuses" >"$W/out" || RC=$?
+  expect_in out 404
+  fin
+
   case_ "pr-wait: usage errors exit 2 with no request"
   sc; start
   run pr-wait o/r 7 --sha "$s7"; expect_rc 2; expect_in err "context"
@@ -451,6 +470,13 @@ g_merge() {
   sc '.statuses=[{id:1,context:"ci / ci-ok (pull_request)",status:"success"}]'; start
   M --context "$CTX" --context "other (push)"; expect_rc 3; expect_in err "other (push)"; expect_no_merge
   expect_count '/statuses' 2   # one read (page 1 and the empty page 2), no waiting
+  fin
+
+  case_ "pr-merge reads the statuses of the head sha, not of the branch name or another ref"
+  sc ".statuses_by_sha={\"$SHA\":[{id:1,context:\"$CTX\",status:\"success\"}],feat:[{id:1,context:\"$CTX\",status:\"failure\"}],main:[],\"${SHA:0:7}\":[]}"; start
+  M --context "$CTX"; expect_rc 0
+  expect_count '^GET /api/v1/repos/o/r/commits/'"$SHA"'/statuses' 2
+  expect_count '/commits/(feat|main)/' 0
   fin
 
   case_ "usage: neither --context nor --no-checks, or both, exits 2 with no request"
