@@ -1523,6 +1523,16 @@ g_joblog() {
   [ -z "$(find "$out" -type f)" ] && ok || bad "files: $(find "$out" -type f)"
   fin
 
+  case_ "job-log: a picked job whose id is no number is skipped and named, the others are written, and the exit is 1"
+  jsc '.jobs["5"]=[{id:"12x",name:"weird",conclusion:"failure"},{id:12,name:"docs",conclusion:"failure"}]'; start; rm -rf "$out"
+  run job-log o/r 5 --out "$out"; expect_rc 1; expect_in err "job 'weird' is skipped: its id is no number"
+  expect_in err "could not be fetched: 'weird' (no numeric id); 1 other log(s) were written"
+  [ -f "$out/5-docs.log" ] && ok || bad "the other log was not written"; expect_in out "docs broke"; expect_count '/logs' 1
+  stop
+  jsc '.jobs["5"]=[{id:null,name:"a",conclusion:"failure"}]'; start; rm -rf "$out"
+  run job-log o/r 5 --out "$out"; expect_rc 1; expect_in err "no job has a numeric id"; expect_count '/logs' 0
+  fin
+
   case_ "job-log: a log goes to disk as it is (NUL bytes, no added newline), whole or not at all"
   jsc '.logs["12"]="a\u0000b\nlast line without newline"'; start; rm -rf "$out"
   run job-log o/r 5 --out "$out"; expect_rc 0

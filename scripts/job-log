@@ -13,16 +13,20 @@
 # The whole set of names is checked before anything is written, so no file of a run overwrites another file
 # of the same run. --job NAME takes the job of that exact name whatever its conclusion. The last N lines
 # (default 60) of each log are printed under a line "== <path> ==".
-# DIR is created when it is missing. DIR is first written out in its plain form (a trailing "/", "/." and
-# "//" are dropped, "." and ".." are resolved by name only, links are not followed); DIR itself, or a file to
-# be written in it, that is a symbolic link is refused (exit 1, the path is named, nothing is written): the
-# script never writes through a link.
+# DIR is created when it is missing. It is first written out in its plain absolute form (realpath -ms: a
+# trailing "/", "/." and "//" are dropped, "." and ".." are resolved by name, links are not followed); that
+# form is what the "== <path> ==" lines print. DIR itself, and each file to be written in it, is refused when
+# it is a symbolic link (exit 1, the path is named, nothing is written). Only that last component is checked:
+# a link in a directory above it (DIR=a/link/sub) is followed, so give a DIR whose parents you trust. A job
+# name cannot add a path component: every character outside A-Z a-z 0-9 . _ - is replaced, so no "/" is left,
+# and every file name starts with "<run-id>-".
 # A regular file of an earlier run with the same name is overwritten. Each log is downloaded to
-# <file>.part and renamed when the download is complete, so a log is whole or not there; no .part file is
-# left behind.
-# A job whose log cannot be fetched (a network error or an HTTP error, the same for both) does not stop the
-# others: every job is tried, the logs that could be read are written and shown, and then the script exits 1
-# and names every job that failed.
+# <file>.part and renamed when the download is complete, so a log is whole or not there; the .part file is
+# removed on every exit but a SIGKILL (on TERM or INT during a download, once curl has ended).
+# A job whose log cannot be fetched (a network error or an HTTP error, the same for both), or a job whose id
+# is no number (it is skipped, as its log cannot be asked for), does not stop the others: every other job is
+# tried, the logs that could be read are written and shown, and then the script exits 1 and names every job
+# that was skipped or failed.
 #
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
@@ -103,9 +107,13 @@ out=$(realpath -ms -- "$out")   # "link/", "link//" and "link/." are the link
 [ ! -e "$out" ] || [ -d "$out" ] || die 1 "$out exists and is not a directory"
 
 # the final names of the whole set, checked before anything is written
-declare -a ids=() names=() files=() jobnames=()
+declare -a ids=() names=() files=() jobnames=() failed=()
 while IFS=$'\t' read -r id name; do
-  is_uint "$id" || { echo "$PROG: a job has no numeric id" >&2; continue; }
+  if ! is_uint "$id"; then
+    echo "$PROG: job '$name' is skipped: its id is no number" >&2
+    failed+=("'$name' (no numeric id)")
+    continue
+  fi
   safe=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')
   [ -n "$safe" ] || safe=job
   ids+=("$id"); names+=("$safe"); jobnames+=("$name")
@@ -133,7 +141,6 @@ done
 mkdir -p "$out"
 
 written=0
-declare -a failed=()
 part=""
 trap '[ -z "$part" ] || rm -f -- "$part"' EXIT
 trap 'exit 130' INT
