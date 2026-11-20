@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests of the shared agent types and what rides with them: designer-gate.sh, brief-check.sh, brief-rules.sh,
-# new-brief.sh, new-task.sh, orch_fill (lib.sh), make-agent-types.sh and the retired make-agents.sh.
+# new-brief.sh, new-task.sh, orch_fill (lib.sh), make-agent-types.sh.
 #
 #   shared-types.sh [GROUP]...        groups: gate check render types (default: all)
 #
@@ -69,7 +69,7 @@ group_gate() {
   denied && ok || bad "no approval: orch-designer must be denied"
   has "$W/out" "Refused by the designer gate"
   runin "$g" -- bash "$gate" tool < <(hook Agent rustee-designer s1)
-  denied && ok || bad "an old <project>-designer type must still be denied"
+  denied && ok || bad "any <name>-designer type must be denied"
   runin "$g" -- bash "$gate" tool < <(hook Agent orch-reviewer s1)
   [ ! -s "$W/out" ] && ok || bad "orch-reviewer must pass untouched"
   runin "$g" -- bash "$gate" tool < <(hook Agent general-purpose s1)
@@ -159,7 +159,7 @@ $(sed '$d' "$W/block" | sed '$d')
   runin -- bash "$chk" < <(hook Agent general-purpose s1 "no block")
   [ ! -s "$W/out" ] && ok || bad "a non-orch type must pass"
   runin -- bash "$chk" < <(hook Agent rustee-implementer s1 "no block")
-  [ ! -s "$W/out" ] && ok || bad "an old per-project type must pass"
+  [ ! -s "$W/out" ] && ok || bad "a non-orch type must pass"
   runin -- bash "$chk" < <(hook Bash orch-runner s1 "no block")
   [ ! -s "$W/out" ] && ok || bad "another tool must pass"
   runin -- bash "$chk" < <(jq -n '{tool_name:"Workflow", tool_input:{script:"agent({subagent_type: \"orch-runner\"})"}}')
@@ -298,12 +298,6 @@ group_types() {
   # the default output directory is under HOME, never the real one
   runin ORCH_AGENTS_ENV="$W/none.env" -- bash "$S/make-agent-types.sh"
   check "default dir is HOME/.claude/agents" test -s "$W/home/.claude/agents/orch-runner.md"
-  # the retired generator still works
-  runin "$CFG" ORCH_AGENTS_DIR="$W/old" -- bash "$S/make-agents.sh"
-  eq "$RC" 0
-  has "$W/old/demo-implementer.md" "name: demo-implementer"
-  has "$W/old/demo-designer.md" "description: USER-INVOKED ONLY"
-  has "$W/old/demo-reviewer.md" "Last line."
 }
 
 groups=("$@"); [ "${#groups[@]}" -gt 0 ] || groups=(gate check render types)
