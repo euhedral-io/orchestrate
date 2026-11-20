@@ -107,6 +107,10 @@ Exit codes of pr-open, pr-wait, pr-merge and job-log:
         pr-open   the create request was sent and failed without a clear answer (timeout, reset, 5xx, 408,
                   429, no status, a 2xx reply without a PR number): the PR may exist; look for it before trying
                   again
+  128+, pr-merge  the script was killed by a signal (128 + its number; no message), or a wrapper such as
+  124   pr-open   timeout ended it with its own code (124): the outcome is open. Treat it as 6: read the PR
+                  (or look for it) before doing anything else. After such a run of pr-merge, a re-run's exit
+                  3 "the PR is already merged" can be the killed run's own merge
 TABLE
 }
 # need_val OPTION ARGC: usage error when an option has no value.
