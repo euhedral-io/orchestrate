@@ -72,15 +72,16 @@ mkdir -p "$W/bin" "$W/home" "$W/tmp"
 # CENV: the only environment a script under test gets; cenv [VAR=value]... COMMAND...
 CENV=(env -i PATH="$W/bin:$PATH0" HOME="$W/home" LANG=C.UTF-8 TMPDIR="$W/tmp")
 cenv() { "${CENV[@]}" "$@"; }
+# the shims run under bash -p, so a BASH_ENV or a function a case puts in the environment runs in none of them
 cat >"$W/bin/curl" <<SHIM
-#!/usr/bin/env bash
+#!/bin/bash -p
 { printf 'ARGV:'; printf ' %q' "\$@"; echo; } >>"$W/curl.args"
 [ ! -e "$W/envlog" ] || env >>"$W/child.env"
 exec "$REAL_CURL" "\$@"
 SHIM
 # the jq shim records its environment on request and fails when an argument holds \$JQ_FAIL_ON
 cat >"$W/bin/jq" <<SHIM
-#!/usr/bin/env bash
+#!/bin/bash -p
 [ ! -e "$W/envlog" ] || env >>"$W/child.env"
 if [ -n "\${JQ_FAIL_ON:-}" ]; then for a in "\$@"; do case \$a in *"\$JQ_FAIL_ON"*) exit 5 ;; esac; done; fi
 exec "$REAL_JQ" "\$@"
@@ -96,7 +97,7 @@ ok() { PASS=$((PASS + 1)); }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL [$CUR] $*"; }
 expect_rc() { [ "$RC" = "$1" ] && ok || { bad "exit code $RC, wanted $1 (stderr: $(head -c 300 "$W/err"))"; }; }
 # expect_in FILE PATTERN: fixed-string match in out, err or log
-expect_in() { grep -qF -- "$2" "$W/$1" && ok || bad "$1 lacks '$2' (has: $(head -c 300 "$W/$1"))"; }
+expect_in() { grep -qF -- "$2" "$W/$1" 2>/dev/null && ok || bad "$1 lacks '$2' (has: $(head -c 300 "$W/$1" 2>/dev/null || true))"; }
 expect_not_in() { if grep -qF -- "$2" "$W/$1" 2>/dev/null; then bad "$1 has '$2'"; else ok; fi; }
 count_log() { grep -cE -- "$1" "$W/log" 2>/dev/null || true; }
 expect_count() { local n; n=$(count_log "$1"); [ "$n" = "$2" ] && ok || bad "log has $n lines matching '$1', wanted $2"; }
@@ -192,27 +193,129 @@ g_lib() {
   fin
 
   case_ "the base URL: loopback names over http://, any host over https://, and a path prefix are accepted"
-  mkdir -p "$W/bin2"; printf '#!/bin/sh\nexit 7\n' >"$W/bin2/curl"; chmod +x "$W/bin2/curl"
+  mkdir -p "$W/bin2"; printf '#!/bin/sh\ncase "$*" in *--version*) echo "curl 8.0.0"; exit 0 ;; esac\nexit 7\n' >"$W/bin2/curl"; chmod +x "$W/bin2/curl"
   for u in "http://localhost:1" "http://LocalHost:1" "http://127.0.0.2:1" "http://127.255.255.254" "http://[::1]:1" "http://127.0.0.1:1/sub" "http://127.0.0.1:1/sub/" "https://forge.example.invalid" "https://forge.example.invalid:8443/sub"; do
     RC=0; cenv PATH="$W/bin2:$PATH0" FORGE_URL="$u" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1 >"$W/out" 2>"$W/err" || RC=$?
     expect_rc 5; expect_in err "cannot talk to the forge"
   done
   : >"$W/log"; fin
 
-  case_ "xtrace is refused (bash -x and SHELLOPTS) with valid arguments, before any request or token read"
+  case_ "xtrace is refused (bash -x, bash -p -x, SHELLOPTS=xtrace bash) with valid arguments, before any request or token read"
   sc; start
   local -A xargs=([pr-open]="o/r --head feat --base main --title Add_thing_(#12) --body-file $W/body"
-    [pr-wait]="o/r 7 --sha ${SHA:0:7} --context x" [pr-merge]="o/r 7 --sha $SHA --base main --message-file $W/msg --no-checks"
+    [pr-wait]="o/r 7 --sha ${SHA:0:7} --context x --timeout 0" [pr-merge]="o/r 7 --sha $SHA --base main --message-file $W/msg --no-checks"
     [job-log]="o/r 5 --out $W/xt-out")
   for s in pr-open pr-wait pr-merge job-log; do
     read -ra xa <<<"${xargs[$s]}"
     RC=0; cenv FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 bash -x "$SCRIPTS/$s" "${xa[@]}" >"$W/out" 2>"$W/err" || RC=$?
     expect_rc 2; expect_in err "xtrace"; expect_token_nowhere
-    RC=0; cenv SHELLOPTS=xtrace FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/$s" "${xa[@]}" >"$W/out" 2>"$W/err" || RC=$?
+    RC=0; cenv FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 /bin/bash -p -x "$SCRIPTS/$s" "${xa[@]}" >"$W/out" 2>"$W/err" || RC=$?
+    expect_rc 2; expect_in err "xtrace"; expect_token_nowhere
+    RC=0; cenv SHELLOPTS=xtrace FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 bash "$SCRIPTS/$s" "${xa[@]}" >"$W/out" 2>"$W/err" || RC=$?
     expect_rc 2; expect_in err "xtrace"; expect_token_nowhere
   done
   [ ! -e "$W/xt-out" ] && ok || bad "job-log made its directory"
   expect_no_request; stop
+
+  case_ "SHELLOPTS=xtrace in the environment of a script run directly is ignored (bash -p): no trace, no token"
+  sc; start
+  for s in pr-open pr-wait pr-merge job-log; do
+    read -ra xa <<<"${xargs[$s]}"
+    RC=0; cenv SHELLOPTS=xtrace FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/$s" "${xa[@]}" >"$W/out" 2>"$W/err" || RC=$?
+    expect_not_in err "+ "; expect_token_nowhere
+  done
+  rm -rf "$W/xt-out"; fin
+
+  case_ "forge-lib.sh refuses to run outside privileged mode"
+  RC=0; cenv bash -c 'PROG=probe; . "$1"; echo sourced' x "$SCRIPTS/forge-lib.sh" >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 2; expect_in err "probe: must run under /bin/bash -p"; expect_not_in out "sourced"
+
+  case_ "the help is the header comment only, not the code that follows it"
+  for s in pr-open pr-wait pr-merge job-log; do
+    RC=0; cenv "$SCRIPTS/$s" --help >"$W/out" 2>"$W/err" || RC=$?
+    expect_rc 0; expect_not_in out "_FORGE_REEXEC"; expect_not_in out "esac"; expect_not_in out "shellcheck"
+    RC=0; cenv bash "$SCRIPTS/$s" --help >"$W/out" 2>"$W/err" || RC=$?
+    expect_rc 0; expect_in out "Exit codes of pr-open"
+  done
+
+  case_ "functions exported by the caller (builtin, command, curl, jq, dirname, readlink, cat) and a BASH_ENV file never run in the shell that reads the token, run directly, as bash SCRIPT or as sh SCRIPT"
+  local how
+  printf '%s\n' 'echo "benv pid=$$ tok=${_FORGE_TOKEN-unset} p=$-" >>"'"$W"'/benvmark"' 'curl() { echo benv-curl >>"'"$W"'/leak"; return 7; }' 'export -f curl' >"$W/benv"
+  for how in direct bash sh; do
+    sc; start; rm -f "$W/leak" "$W/benvmark"
+    local -a pre=(); [ "$how" = direct ] || pre=("$how")
+    RC=0; cenv BASH_ENV="$W/benv" ENV="$W/benv" \
+      'BASH_FUNC_builtin%%=() { echo builtin "$@" >>"'"$W"'/leak"; }' 'BASH_FUNC_command%%=() { echo command "$@" >>"'"$W"'/leak"; cat /dev/fd/* >>"'"$W"'/leak" 2>/dev/null; }' \
+      'BASH_FUNC_curl%%=() { echo curl "$@" >>"'"$W"'/leak"; }' 'BASH_FUNC_jq%%=() { echo jq >>"'"$W"'/leak"; }' \
+      'BASH_FUNC_dirname%%=() { echo dirname >>"'"$W"'/leak"; }' 'BASH_FUNC_readlink%%=() { echo readlink >>"'"$W"'/leak"; echo /nonexistent; }' \
+      'BASH_FUNC_cat%%=() { echo cat >>"'"$W"'/leak"; }' \
+      FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "${pre[@]}" "$SCRIPTS/pr-merge" o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --context "$CTX" >"$W/out" 2>"$W/err" || RC=$?
+    expect_rc 0; expect_in out "merged $MC"
+    [ ! -e "$W/leak" ] && ok || bad "$how: a function from the environment ran: $(head -c 300 "$W/leak")"
+    if [ "$how" = bash ]; then
+      # bash reads BASH_ENV before the script's first line, in the shell that then runs /bin/bash -p: once, with no token
+      [ "$(grep -c '^benv ' "$W/benvmark" 2>/dev/null)" = 1 ] && expect_in benvmark "tok=unset" && expect_not_in benvmark "p=hp" || bad "BASH_ENV: $(cat "$W/benvmark" 2>&1)"
+    else
+      [ ! -e "$W/benvmark" ] && ok || bad "$how: BASH_ENV or ENV ran: $(cat "$W/benvmark")"
+    fi
+    expect_not_in benvmark "$FTOK"; fin
+  done
+
+  case_ "exec and exit replaced by exported functions, or a marker set by the caller: the script stops (exit 1) before anything is read or sent"
+  sc; start; rm -f "$W/leak"
+  RC=0; cenv 'BASH_FUNC_exec%%=() { echo exec "$@" >>"'"$W"'/leak"; }' 'BASH_FUNC_exit%%=() { echo exit >>"'"$W"'/leak"; }' \
+    FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 bash "$SCRIPTS/pr-merge" o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --no-checks >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 1; expect_in err "must run under /bin/bash -p"; expect_in leak "exec /bin/bash -p -- $SCRIPTS/pr-merge o/r 7"; expect_no_request
+  RC=0; cenv _FORGE_REEXEC=1 FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 bash "$SCRIPTS/pr-merge" o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --no-checks >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 1; expect_in err "must run under /bin/bash -p"; expect_no_request
+  fin
+
+  case_ "the arguments reach the run under /bin/bash -p exactly (spaces, empty, a leading dash, glob characters)"
+  sc; start
+  printf 'x\n\nCloses #12\n' >"$W/b sp*"
+  for how in direct bash; do
+    local -a pre=(); [ "$how" = direct ] || pre=(bash)
+    RC=0; cenv FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "${pre[@]}" "$SCRIPTS/pr-open" o/r --head 'feat x*' --base '' --title "Add  thing  (#12)" --body-file "$W/b sp*" >"$W/out" 2>"$W/err" || RC=$?
+    expect_rc 2; expect_in err "--base is required"
+    RC=0; cenv FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "${pre[@]}" "$SCRIPTS/pr-open" o/r --head 'feat x*' --base '-m ain' --title "Add  thing  (#12)" --body-file "$W/b sp*" >"$W/out" 2>"$W/err" || RC=$?
+    expect_rc 0
+    b=$(posted_body '^POST /api/v1/repos/o/r/pulls '); : >"$W/log"
+    [ "$(jq -c '[.head, .base, .title]' <<<"$b")" = '["feat x*","-m ain","WIP: Add  thing  (#12)"]' ] && ok || bad "$how: sent $b"
+  done
+  rm -f "$W/b sp*"; fin
+
+  case_ "a ~/.jq that redefines index does not let a PR labelled final merge (jq loads no ~/.jq)"
+  sc '.prs["7"].labels=[{name:"final"}]'; start
+  printf 'def index($i): null;\n' >"$W/home/.jq"
+  M --context "$CTX"; expect_rc 3; expect_in err "final"; expect_no_merge
+  printf 'def x: ;;\n' >"$W/home/.jq"; stop; sc; start
+  M --context "$CTX"; expect_rc 0; expect_in out "merged $MC"
+  rm -f "$W/home/.jq"; fin
+
+  case_ "jq missing, curl missing, or a curl older than 7.84 or of no known version: exit 2 before any request"
+  sc; start
+  mkdir -p "$W/nojq" "$W/oldcurl"
+  local t
+  for t in bash env timeout sed grep tr head tail cat stat id sort uniq wc mv rm mkdir sleep readlink realpath dirname; do
+    ln -sf "$(type -P "$t")" "$W/nojq/$t"
+  done
+  RC=0; cenv PATH="$W/nojq" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-merge" o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --no-checks >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 2; expect_in err "jq not found on PATH"
+  ln -sf "$W/bin/jq" "$W/nojq/jq"
+  RC=0; cenv PATH="$W/nojq" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 2; expect_in err "curl not found on PATH"
+  for v in "curl 7.83.1 (x86_64-pc-linux-gnu) libcurl/7.83.1" "curl 6.99.0" "something else" ""; do
+    printf '#!/usr/bin/env bash\ncase "$*" in *--version*) printf "%%s\\nRelease-Date: x\\n" "%s"; exit 0 ;; esac\nexec "%s" "$@"\n' "$v" "$REAL_CURL" >"$W/oldcurl/curl"; chmod +x "$W/oldcurl/curl"
+    EXTRA_ENV=(PATH="$W/oldcurl:$W/bin:$PATH0"); run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --no-checks; EXTRA_ENV=(X_UNUSED=1)
+    expect_rc 2; case $v in curl\ [0-9]*) expect_in err "is too old: 7.84 or newer is needed" ;; *) expect_in err "cannot tell the version of curl" ;; esac
+  done
+  expect_no_request
+  for v in "curl 7.84.0 (x)" "curl 8.0.1"; do
+    printf '#!/usr/bin/env bash\ncase "$*" in *--version*) printf "%%s\\n" "%s"; exit 0 ;; esac\nexec "%s" "$@"\n' "$v" "$REAL_CURL" >"$W/oldcurl/curl"; chmod +x "$W/oldcurl/curl"
+    EXTRA_ENV=(PATH="$W/oldcurl:$W/bin:$PATH0"); run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --no-checks --keep-branch; EXTRA_ENV=(X_UNUSED=1)
+    expect_rc 0; expect_in out "merged $MC"; stop; sc; start
+  done
+  fin
 
   case_ "token file: mode, missing, symlink, owner-only, missing key"
   sc; start
@@ -278,7 +381,10 @@ g_lib() {
   EXTRA_ENV=(XDG_CONFIG_HOME="$W/xdg" CURL_HOME="$W/chome"); run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1; expect_rc 4
   EXTRA_ENV=(X_UNUSED=1)
   expect_not_in err "Authorization"; expect_not_in err "> GET"
-  [ "$(grep -c '^ARGV: -q --noproxy \\\* ' "$W/curl.args")" = "$(grep -c '^ARGV:' "$W/curl.args")" ] && ok || bad "a curl call does not start with -q --noproxy '*': $(head -c 300 "$W/curl.args")"
+  # every call starts with -q --noproxy '*', save the version check, which is exactly "-q --version", once
+  local nall nver
+  nall=$(grep -c '^ARGV:' "$W/curl.args"); nver=$(grep -cx 'ARGV: -q --version' "$W/curl.args" || true)
+  [ "$(grep -c '^ARGV: -q --noproxy \\\* ' "$W/curl.args")" = $((nall - nver)) ] && [ "$nver" = 1 ] && ok || bad "a curl call does not start with -q --noproxy '*': $(head -c 300 "$W/curl.args")"
   rm -f "$W/home/.curlrc"; fin
 
   case_ "no proxy from the environment ever sees a request"
@@ -597,7 +703,7 @@ g_wait() {
   sc '.fail=[{match:"GET /repos/o/r/pulls/7$",code:503,message:"down"}]'; start
   run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 5; expect_in err "HTTP 503: down"; expect_in err "timeout after 0s"; stop
   mkdir -p "$W/bin5"
-  printf '#!/usr/bin/env bash\nn=$(cat "%s/cnt" 2>/dev/null || echo 0); echo $((n + 1)) >"%s/cnt"\n[ "$n" -ge 2 ] || exit 7\nexec "%s" "$@"\n' "$W" "$W" "$REAL_CURL" >"$W/bin5/curl"; chmod +x "$W/bin5/curl"
+  printf '#!/usr/bin/env bash\ncase "$*" in *--version*) exec "%s" "$@" ;; esac\nn=$(cat "%s/cnt" 2>/dev/null || echo 0); echo $((n + 1)) >"%s/cnt"\n[ "$n" -ge 2 ] || exit 7\nexec "%s" "$@"\n' "$REAL_CURL" "$W" "$W" "$REAL_CURL" >"$W/bin5/curl"; chmod +x "$W/bin5/curl"
   rm -f "$W/cnt"; sc; start
   EXTRA_ENV=(PATH="$W/bin5:$PATH0"); run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 150; EXTRA_ENV=(X_UNUSED=1)
   expect_rc 0; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 1

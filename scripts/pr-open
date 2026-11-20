@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 # Open a pull request on the forge (Gitea). A draft unless --ready.
 #
 #   pr-open OWNER/REPO --head BRANCH --base BRANCH --title TITLE --body-file FILE
@@ -18,10 +18,28 @@
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
 # must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
+
+# Privileged mode (bash -p): no function is imported from the environment, and BASH_ENV, ENV and SHELLOPTS
+# are ignored. "bash pr-open" or "sh pr-open" starts without it, so the script first runs itself again under
+# /bin/bash -p, once: the marker _FORGE_REEXEC stops a second round. Until then no command runs that a
+# function from the environment could replace, save exec and exit; if those return, the expansion of the
+# empty _forge_stop ends the shell (exit 1).
+case $- in
+  *p*) ;;
+  *)
+    case $- in *x*) echo "pr-open: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
+    # shellcheck disable=SC2093  # the lines after exec run only when it did not happen
+    case ${_FORGE_REEXEC-} in '') _FORGE_REEXEC=1 exec /bin/bash -p -- "$0" "$@" ;; esac
+    _forge_stop=
+    : "${_forge_stop:?pr-open must run under /bin/bash -p and could not run itself again under it}"
+    ;;
+esac
+unset _FORGE_REEXEC
 set -euo pipefail
 PROG="pr-open"
+_self=$(readlink -f -- "${BASH_SOURCE[0]}")
 # shellcheck source=forge-lib.sh
-. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/forge-lib.sh"
+. "${_self%/*}/forge-lib.sh"
 
 repo="" head="" base="" title="" body_file="" ready=0 promotion=0
 declare -a labels=() pos=()

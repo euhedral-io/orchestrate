@@ -2,35 +2,35 @@
 # Shared code of the forge scripts (pr-open, pr-wait, pr-merge, job-log). Sourced, never run.
 #
 # The caller sets PROG (its own name) before sourcing and calls forge_init once. What this file does:
-#   - refuses to run under xtrace (set -x, SHELLOPTS=xtrace): a trace would print the token;
+#   - refuses to run outside bash's privileged mode (bash -p: no function is imported from the environment,
+#     and BASH_ENV, ENV and SHELLOPTS are ignored; each script runs itself again under /bin/bash -p first);
+#   - refuses to run under xtrace (bash -p -x): a trace would print the token;
 #   - finds the base URL: FORGE_URL, else the first line of ~/.config/forge/url; no URL: exit 2;
 #   - reads the token: key GITEA_AGENTS_TOKEN of ~/gitea/.env. FORGE_ENV_FILE replaces that path and
 #     exists for the tests only. The file must be a regular file owned by you with mode 0600 or 0400;
+#   - checks that jq and curl are on PATH and that curl is 7.84 or newer (exit 2 otherwise);
 #   - sends the token only in a header curl reads from a process substitution, so it is never in an
 #     argument list, and never prints it; no variable of this file is exported;
 #   - runs curl with -q as its first argument (no ~/.curlrc, $CURL_HOME or XDG curlrc: a "-v" or "--trace"
 #     there would print the Authorization header) and with --noproxy '*' (the forge is local; a proxy from
 #     the environment must never see the token). This wrapper is the only place that calls curl;
-#   - removes any shell function the caller exported under the name of a command this file or the scripts run
-#     (curl, jq, sed, ...), calls curl as "command curl" and defines jq as a function that runs "command jq";
+#   - calls curl as "command curl" and defines jq as a function that runs "command jq" with HOME set to a
+#     directory that does not exist, so jq loads no ~/.jq;
 #   - api / api_ok / get_all: one call, one paged list. A failed call prints the HTTP status and the
 #     reply's message field (never headers) and exits 1. API_TOTAL is the reply's X-Total-Count header ("" when
 #     there is none);
 #   - get_statuses: every status of a commit, see there.
+case $- in *p*) ;; *) echo "${PROG:-forge}: must run under /bin/bash -p" >&2; exit 2 ;; esac
 case $- in *x*) echo "${PROG:-forge}: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
-case ${SHELLOPTS:-} in *xtrace*) echo "${PROG:-forge}: refusing to run with xtrace (SHELLOPTS): it would print the token" >&2; exit 2 ;; esac
 umask 077
-# Functions in the caller's environment (export -f) could shadow the commands used below and see the token.
-builtin unset -f -- curl jq sed grep tr head tail cat stat id sort uniq wc mv rm mkdir sleep dirname readlink realpath timeout \
-  command printf echo read test '[' 2>/dev/null || true
-# jq is called through command, like curl, from here on (a function of this name defined later by this file's
-# own scripts would have to be written on purpose)
-jq() { command jq "$@"; }
+# jq is called through command, like curl; HOME=/nonexistent keeps a ~/.jq (definitions jq adds to every
+# program) out of every check
+jq() { HOME=/nonexistent command jq "$@"; }
 
 # A variable that arrives in the caller's environment keeps its export attribute when the script assigns
 # it, and would then reach every child process. Drop the attribute from everything this file sets, before
 # the first assignment. The token has a script-private name, so a caller's TOKEN is never involved.
-set +a   # SHELLOPTS=allexport in the caller's environment would export every assignment below
+set +a   # "bash -p -a pr-merge" would export every assignment below
 export -n PROG API_RC API_CODE API_BODY API_TOTAL API _FORGE_TOKEN LIMIT MAX_PAGES STATUS_READS
 LIMIT=50        # Gitea caps a page at 50 by default; a lower server cap is safe because paging runs to an empty page
 MAX_PAGES=500
@@ -39,10 +39,10 @@ API_RC=0 API_CODE="" API_BODY="" API_TOTAL="" API="" _FORGE_TOKEN=""
 
 # die CODE MESSAGE...
 die() { local code=$1; shift; echo "$PROG: $*" >&2; exit "$code"; }
-# usage_print FILE: print the header comment of FILE (from its second line up to "set -euo"), then the table of
-# exit codes, which is the same for the four scripts, and exit 0 is the caller's business.
+# usage_print FILE: print the header comment of FILE (from its second line up to the first line that is no
+# comment), then the table of exit codes, which is the same for the four scripts; exit 0 is the caller's business.
 usage_print() {
-  sed -n '2,/^set -euo/p' "$1" | sed -e '$d' -e 's/^# \{0,1\}//'
+  sed -n '2,${/^#/!q;s/^# \{0,1\}//;p}' "$1"
   cat <<'TABLE'
 
 Exit codes of pr-open, pr-wait, pr-merge and job-log:
@@ -83,9 +83,10 @@ is_loopback_host() {
 }
 
 forge_init() {
-  local base="" f mode key=GITEA_AGENTS_TOKEN tf scheme auth
-  command -v jq >/dev/null || die 2 "jq not found"
-  command -v curl >/dev/null || die 2 "curl not found"
+  local base="" f mode key=GITEA_AGENTS_TOKEN tf scheme auth v
+  # type -P looks at PATH only (jq is also the name of the function above)
+  type -P jq >/dev/null || die 2 "jq not found on PATH"
+  type -P curl >/dev/null || die 2 "curl not found on PATH"
   base=${FORGE_URL-}
   if [ -z "$base" ]; then
     f=$HOME/.config/forge/url
@@ -112,6 +113,11 @@ forge_init() {
   _FORGE_TOKEN=$(sed -n "s/^${key}=//p" "$tf" | head -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")
   [ -n "$_FORGE_TOKEN" ] || die 2 "no token found in the token file"
   case $_FORGE_TOKEN in *[[:space:]]*) die 2 "the token contains white space" ;; esac
+  # %header{} in -w (the X-Total-Count reads) needs curl 7.84
+  v=$(command curl -q --version </dev/null 2>/dev/null) || v=""
+  v=${v%%$'\n'*}
+  [[ $v =~ ^curl\ ([0-9]+)\.([0-9]+)\. ]] || die 2 "cannot tell the version of curl"
+  (( BASH_REMATCH[1] > 7 || (BASH_REMATCH[1] == 7 && BASH_REMATCH[2] >= 84) )) || die 2 "curl ${BASH_REMATCH[1]}.${BASH_REMATCH[2]} is too old: 7.84 or newer is needed"
 }
 
 hdr() { printf 'Authorization: token %s\n' "$_FORGE_TOKEN"; }

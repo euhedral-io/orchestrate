@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 # Merge a pull request on the forge (Gitea) with a merge commit, after refusing everything unsafe.
 #
 #   pr-merge OWNER/REPO PR --sha FULL_SHA --base BRANCH --message-file FILE [--keep-branch]
@@ -51,10 +51,28 @@
 # must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
 # Test only: FORGE_TEST_MERGE_RETRIES (default 5), FORGE_TEST_MERGE_DELAY (seconds between the retries,
 # default 3) and FORGE_TEST_REREAD_DELAY (seconds between the re-reads after an open outcome, default 5).
+
+# Privileged mode (bash -p): no function is imported from the environment, and BASH_ENV, ENV and SHELLOPTS
+# are ignored. "bash pr-merge" or "sh pr-merge" starts without it, so the script first runs itself again under
+# /bin/bash -p, once: the marker _FORGE_REEXEC stops a second round. Until then no command runs that a
+# function from the environment could replace, save exec and exit; if those return, the expansion of the
+# empty _forge_stop ends the shell (exit 1).
+case $- in
+  *p*) ;;
+  *)
+    case $- in *x*) echo "pr-merge: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
+    # shellcheck disable=SC2093  # the lines after exec run only when it did not happen
+    case ${_FORGE_REEXEC-} in '') _FORGE_REEXEC=1 exec /bin/bash -p -- "$0" "$@" ;; esac
+    _forge_stop=
+    : "${_forge_stop:?pr-merge must run under /bin/bash -p and could not run itself again under it}"
+    ;;
+esac
+unset _FORGE_REEXEC
 set -euo pipefail
 PROG="pr-merge"
+_self=$(readlink -f -- "${BASH_SOURCE[0]}")
 # shellcheck source=forge-lib.sh
-. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/forge-lib.sh"
+. "${_self%/*}/forge-lib.sh"
 
 sha="" want_base="" msg_file="" keep=0 nochecks=0
 declare -a ctxs=() pos=()
