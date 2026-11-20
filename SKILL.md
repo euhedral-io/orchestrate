@@ -9,7 +9,7 @@ A coordinator session runs the project; agents do the work. The roles are separa
 
 ## Roles
 
-- **Coordinator (you):** picks work by user-visible value, writes briefs, sets tasks up with the scripts, reads reports, routes review findings, merges with `--no-ff`, gates, deploys per batch, records decisions, keeps the GitLab issues current (they are the one record of what is queued, in progress and done). Never implements, never reviews code (a two-line doc fix or merge-conflict resolution is fine).
+- **Coordinator (you):** picks work by user-visible value, writes briefs, sets tasks up with the scripts, reads reports, routes review findings, merges with `--no-ff`, gates, deploys per batch, records decisions, keeps the Gitea issues current (they are the one record of what is queued, in progress and done). Never implements, never reviews code (a two-line doc fix or merge-conflict resolution is fine).
 - **Implementer:** one agent per task, a mid-tier model (Sonnet), working only in its own worktree and scratch dir from a written brief. Follow-ups after a review go to the *same* agent (it has the context); a new agent starts only when the old one is stale or the task is different.
 - **Runner:** the smallest model (Haiku), for work that needs no judgement about the code: measurement and benchmark runs, gate runs, digests of logs and transcripts, and simple mechanical changes (a rename, a constant, a doc fix, a script) from an exact brief with the commands spelled out. It reports numbers and stops at the first surprise. Use it whenever the brief can say exactly what to run or change; if the task turns out to need a decision, it goes to an implementer.
 - **Designer (user-invoked only):** the strongest model (Fable), for one design problem: it reads the code, decides, and writes a design doc with numbered build steps that smaller models implement. **Launch it only when the user has said, in their own words and for this task, to use the designer / Fable. Never pick it yourself**, however hard the problem looks, and never as an escalation after a failure; a standing instruction or an earlier task's approval does not carry over. Without that word, planning and research go to the review model. If you think a problem deserves the designer, say so to the user in one line and carry on with the review model unless they answer.
@@ -25,8 +25,8 @@ Agent cap: as the project config says (`ORCH_CAP`, often 2). Reviews and impleme
 - Decide technical options yourself inside the constraints; ask the user one question per message, with a recommendation.
 - Escalate a model on capability failures, never on running out of context. Follow-ups to the same agent while it is under about 150k; never put a context stop in a brief. After two failed rounds of one design, redesign.
 - Briefs inline in the Agent prompt. A correction that must land now: message, then kill the command the agent is blocked on. TaskStop a reported agent that still has background work.
-- Issue status is yours: claim an agent's issues when it starts (`issue_claim` on the `backlog` server, which sets the labels `in-progress` and `claimed:<agent>`), close them after the merge with the commit; status lives in the GitLab issues, not in a file. The conventions are in the global CLAUDE.md, "Tickets: GitLab issues"; the backlog server's old task store is a read-only archive.
-- PRs are drafts until ready; never merge a PR without the user's word for that PR. No issue ids, session links or attribution in commits, PRs, MRs or docs.
+- Issue status is yours: claim an agent's issues when it starts (`issue_claim` on the `backlog` server, which sets the labels `in-progress` and `claimed:<agent>`), close them after the merge with the commit; status lives in the Gitea issues, not in a file. The conventions are in the global CLAUDE.md, "Tickets: Gitea issues"; the backlog server's old task store is a read-only archive.
+- PRs are drafts until ready; never merge a PR without the user's word for that PR. No issue ids, session links or attribution in commits, PRs or docs.
 - Heavy work through the arbiter, a series as one short job per run; clean worktrees, targets and scratch after each merge.
 
 ## The loop
@@ -65,7 +65,7 @@ The review brief carries the diff range, the implementer's claims verbatim, the 
 
 ## Bookkeeping
 
-- **Issues:** every deferred finding gets an issue; closed issues get the commit; PR and MR text and commits never cite issue ids (on GitHub `#N` links to an unrelated PR).
+- **Issues:** every deferred finding gets an issue; closed issues get the commit; PR text and commits never cite issue ids (on GitHub `#N` links to an unrelated PR).
 - **Handoff file** (`assets/HANDOFF.md.template`): written once, only when the user asks one session to set up the next (the role, the binding rules, where things are). It is not kept current; status lives in the issues.
 - **Memory:** a user correction becomes a memory entry the same day (OpenViking: user scope for a general rule, the project for a project fact), and the right rules file is updated so agents get it too: a rule for every project goes in this skill (`references/agent-rules.md` or `coordinator-rules.md`), a project fact in the project's RULES.md.
 - **Commits:** no session links or attribution trailers unless the project asks for them.

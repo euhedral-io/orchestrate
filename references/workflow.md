@@ -16,8 +16,8 @@ Give the diff range, the claims verbatim, the binding rules, and a numbered "loo
 `git merge --no-ff` into the integration branch with a message that says what changed for the user, not which branch. Run the full gate yourself (lint, the touched crates' tests, and the device, parity, load and leak runs the change calls for; no implementer has run them), send a failure back to the same implementer, push with retries, and deploy once per batch of merges or before a hardware run. Resolve doc conflicts yourself; code conflicts go back to the implementer.
 
 ## Bookkeeping
-- Issues: findings deferred as GitLab issues with file:line, scenario and fix; closed issues get the commit; never cite ids in commits, MRs or PRs.
-- Status: in the GitLab issues (claims, comments on the issue in progress, closed or dropped with the commit). A handoff file is written once, when the user asks a session to set up its successor; it is not updated after that.
+- Issues: findings deferred as Gitea issues with file:line, scenario and fix; closed issues get the commit; never cite ids in commits or PRs.
+- Status: in the Gitea issues (claims, comments on the issue in progress, closed or dropped with the commit). A handoff file is written once, when the user asks a session to set up its successor; it is not updated after that.
 - Memory: every user correction the same day; RULES.md updated so agents get it.
 - Measurements: the numbers go into the repo's docs; raw runs are deleted; no machine path in the repo.
 
@@ -27,7 +27,7 @@ Give the diff range, the claims verbatim, the binding rules, and a numbered "loo
 - `references/coordinator-rules.md` (this skill): the coordinator's standing rules with the reasons; SKILL.md lists them in one line each.
 
 ## The env keys (`~/.config/orchestrate/<project>.env`)
-ORCH_PROJECT, ORCH_ISSUE_PROJECT (the GitLab project of its issues, default euhedral/ORCH_PROJECT), ORCH_REPO, ORCH_INTEGRATION_BRANCH, ORCH_INTEGRATION_WORKTREE, ORCH_WORK, ORCH_COORD (default <work>/coord), ORCH_TARGETS (default <work>/targets), ORCH_SCRATCH (optional: the work-drive root that holds task scratch; end-task.sh deletes the cargo targets left there), ORCH_WORKTREES (default <repo>/.claude/worktrees), ORCH_BRANCH_PREFIX, ORCH_AGENT_SUFFIX, ORCH_CAP, ORCH_IMPL_MODEL, ORCH_REVIEW_MODEL, ORCH_LIGHT_MODEL, ORCH_DESIGN_MODEL and their *_EFFORT, ORCH_COMPACT_WINDOW, ORCH_CACHE_TTL, ORCH_AGENT_MCP, ORCH_HEAVY_PREFIX, ORCH_GATE, ORCH_LOCAL_CHECKS, ORCH_DEPLOY. `init.sh` fills the integration branch from the remote's default branch and guesses ORCH_GATE and ORCH_LOCAL_CHECKS from the build files (Cargo, Go, Gradle, npm, Python, make).
+ORCH_PROJECT, ORCH_ISSUE_PROJECT (the Gitea repo of its issues, default euhedral/ORCH_PROJECT), ORCH_REPO, ORCH_INTEGRATION_BRANCH, ORCH_INTEGRATION_WORKTREE, ORCH_WORK, ORCH_COORD (default <work>/coord), ORCH_TARGETS (default <work>/targets), ORCH_SCRATCH (optional: the work-drive root that holds task scratch; end-task.sh deletes the cargo targets left there), ORCH_WORKTREES (default <repo>/.claude/worktrees), ORCH_BRANCH_PREFIX, ORCH_AGENT_SUFFIX, ORCH_CAP, ORCH_IMPL_MODEL, ORCH_REVIEW_MODEL, ORCH_LIGHT_MODEL, ORCH_DESIGN_MODEL and their *_EFFORT, ORCH_COMPACT_WINDOW, ORCH_CACHE_TTL, ORCH_AGENT_MCP, ORCH_HEAVY_PREFIX, ORCH_GATE, ORCH_LOCAL_CHECKS, ORCH_DEPLOY. `init.sh` fills the integration branch from the remote's default branch and guesses ORCH_GATE and ORCH_LOCAL_CHECKS from the build files (Cargo, Go, Gradle, npm, Python, make).
 
 ## A worked cycle (from a VR player project)
 1. `new-task.sh host-tier` → worktree, branch `arch/host-tier`, scratch, brief skeleton.
