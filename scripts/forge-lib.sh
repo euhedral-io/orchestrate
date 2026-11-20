@@ -11,7 +11,7 @@
 #   - api / api_ok / get_all: one call, one paged list. A failed call prints the HTTP status and the
 #     reply's message field (never headers) and exits 1.
 case $- in *x*) echo "${PROG:-forge}: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
-case ${SHELLOPS:-} in *xtrace*) echo "${PROG:-forge}: refusing to run with xtrace (SHELLOPTS): it would print the token" >&2; exit 2 ;; esac
+case ${SHELLOPTS:-} in *xtrace*) echo "${PROG:-forge}: refusing to run with xtrace (SHELLOPTS): it would print the token" >&2; exit 2 ;; esac
 umask 077
 
 LIMIT=50        # Gitea caps a page at 50 by default; a lower server cap is safe because paging runs to an empty page

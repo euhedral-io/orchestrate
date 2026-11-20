@@ -113,13 +113,13 @@ fi
 del=true
 [ "$keep" = 0 ] || del=false
 payload=$(jq -n -c --arg t "Merge branch '$head_ref' into '$base_ref'" --rawfile m "$msg_file" --arg s "$sha" --argjson d "$del" \
-  '{Do: "merge", merge_title_field: $t, merge_message_field: $m, head_commit_id: $s, delete_branch_after_merge: $d}')
+  '{do: "merge", merge_title_field: $t, merge_message_field: $m, head_commit_id: $s, delete_branch_after_merge: $d}')
 attempt=0
 while :; do
   api POST "/repos/$repo/pulls/$pr/merge" "$payload"
   [[ $API_CODE == 405 ]] || break
   msg=$(api_message)
-  if [[ $msg == *"try again later"* && $attempt -lt $retries ]]; then
+  if [[ ( $msg == *"try again later"* || $API_BODY == *"try again later"* ) && $attempt -lt $retries ]]; then
     attempt=$((attempt + 1))
     sleep "$delay"
     continue

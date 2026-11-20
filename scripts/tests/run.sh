@@ -374,7 +374,7 @@ g_merge() {
   M --context "$CTX"; expect_rc 0; expect_in out "merged $MC"
   expect_count '^POST /api/v1/repos/o/r/pulls/7/merge ' 1
   b=$(posted_body '^POST .*/merge ')
-  [ "$(jq -r .Do <<<"$b")" = merge ] && ok || bad "Do: $b"
+  [ "$(jq -r .do <<<"$b")" = merge ] && ok || bad "Do: $b"
   [ "$(jq -r .merge_title_field <<<"$b")" = "Merge branch 'feat' into 'main'" ] && ok || bad "title: $b"
   [ "$(jq -r .merge_message_field <<<"$b")" = "$(cat "$W/msg")" ] && ok || bad "message: $b"
   [ "$(jq -r .head_commit_id <<<"$b")" = "$SHA" ] && ok || bad "head_commit_id: $b"
@@ -478,6 +478,11 @@ g_merge() {
   case_ "transient 405 is retried, then merged"
   sc '.merge_replies=[[405,"Please try again later"],[405,"Please try again later"],[200,""]]'; start
   M --context "$CTX"; expect_rc 0; expect_in out "merged $MC"; expect_count '^POST .*/merge ' 3
+  fin
+
+  case_ "a transient 405 whose body is plain text is retried too"
+  sc '.merge_replies=[[405,"Please try again later","raw"],[200,""]]'; start
+  M --context "$CTX"; expect_rc 0; expect_count '^POST .*/merge ' 2
   fin
 
   case_ "transient 405 that never clears stops after the bound"

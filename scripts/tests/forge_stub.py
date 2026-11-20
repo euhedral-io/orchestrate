@@ -15,7 +15,7 @@ The scenario (JSON) holds:
   labels            [{id,name}]         (GET /repos/../labels, paged)
   statuses          [{id,context,status}] or statuses_seq: [[..],[..]] (one entry per first-page read)
   runs              [{id,head_sha,..}]  jobs {"<run>": [{id,name,conclusion}]}  logs {"<job>": "text"}
-  merge_replies     [[code, message], ..] consumed in order, the last repeats (default [[200, ""]])
+  merge_replies     [[code, message(, "raw")], ..] consumed in order, the last repeats (default [[200, ""]])
   merge_no_effect   true: a 200 merge leaves the PR unmerged
   fail              [{match: regex over "METHOD /path", code, message}]  forced error replies
   cap               page size cap (default 50)
@@ -102,7 +102,11 @@ class H(BaseHTTPRequestHandler):
         r = re.match(r"^/pulls/(\d+)/merge$", rest)
         if method == "POST" and r:
             reps = S["merge_replies"]
-            code, msg = reps[min(state["merge_i"], len(reps) - 1)]
+            rep = reps[min(state["merge_i"], len(reps) - 1)]
+            code, msg = rep[0], rep[1]
+            if len(rep) > 2:  # a third entry: send the message as plain text, not JSON
+                state["merge_i"] += 1
+                return self.send(code, text=msg)
             state["merge_i"] += 1
             if code < 300 and not S.get("merge_no_effect"):
                 pr = S["prs"][r.group(1)]
