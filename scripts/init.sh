@@ -93,4 +93,5 @@ if [ ! -e "${ORCH_AGENTS_DIR:-$HOME/.claude/agents}/orch-implementer.md" ]; then
 fi
 echo "issue project: ${ORCH_ISSUE_PROJECT:-euhedral/$name}"
 echo "next: fill $rules with $name's facts and then new-task.sh <task> (its brief ends with the rules block that brief-rules.sh renders from RULES.md)"; echo "(check $cfg too)"
+echo "set ORCH_AGENT_SUFFIX in $cfg to the first 8 characters of the coordinator's session id (it holds a timestamp now): agent names are <task>-<suffix>, and unique names are a global rule"
 echo "(the first agent file in a new ~/.claude/agents may need a Claude Code restart before the types are listed)"

@@ -4,8 +4,8 @@
 #   designer-gate.sh prompt   UserPromptSubmit: when the user's own message names the designer or Fable,
 #                             record one approval for this session; "don't use the designer" takes it back.
 #   designer-gate.sh tool     PreToolUse on Agent|Task|Workflow: a launch of an agent type that ends in
-#                             "-designer" (the shared orch-designer; the old <project>-designer types match
-#                             too) is refused unless this session holds an approval.
+#                             "-designer" (the shared orch-designer; any other
+#                             <name>-designer type matches too) is refused unless this session holds an approval.
 # An approval covers one designer launch: the first launch stamps it, relaunches pass for RETRY_S after
 # that (a failed start can be repeated), then the user has to name the designer again. An unused approval
 # lapses after TTL_S. Every other agent type passes untouched; so does a message to a designer that is
