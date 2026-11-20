@@ -87,10 +87,15 @@ cat >"$W/bin/jq" <<SHIM
 if [ -n "\${JQ_FAIL_ON:-}" ]; then for a in "\$@"; do case \$a in *"\$JQ_FAIL_ON"*) exit 5 ;; esac; done; fi
 exec "$REAL_JQ" "\$@"
 SHIM
-# the sleep shim records every pause the scripts ask for (one line of arguments per call) and returns at once
+# the sleep shim records every pause the scripts ask for (one line of arguments per call) and returns at once;
+# past 200 pauses since the stub started it fails and leaves $W/sleep.cap, which fails the case at its stop: a
+# loop that should have ended fails fast instead of polling the stub until the timeout of 15 s
 cat >"$W/bin/sleep" <<SHIM
 #!/bin/bash -p
 printf '%s\\n' "\$*" >>"$W/sleeps"
+mapfile -t _l <"$W/sleeps"
+if [ "\${#_l[@]}" -gt 200 ]; then echo "sleep shim: more than 200 pauses" >&2; : >>"$W/sleep.cap"; exit 1; fi
+exit 0
 SHIM
 chmod +x "$W/bin/curl" "$W/bin/jq" "$W/bin/sleep"
 printf 'OTHER=1\nGITEA_AGENTS_TOKEN=%s\n' "$FTOK" >"$W/env"
@@ -129,14 +134,17 @@ read_port() {
   printf -v "$2" '%s' "$p"
 }
 start() {
-  rm -f "$W/pf" "$W/log" "$W/curl.args" "$W/out" "$W/err" "$W/child.env" "$W/sleeps"; : >"$W/curl.args"
+  rm -f "$W/pf" "$W/log" "$W/curl.args" "$W/out" "$W/err" "$W/child.env" "$W/sleeps" "$W/sleep.cap"; : >"$W/curl.args"
   mkfifo "$W/pf"
   ( exec "${CENV[@]}" STUB_TOKEN="$FTOK" python3 -I "$here/forge_stub.py" "$W/scn.json" "$W/pf" "$W/log" ) &
   STUB_PID=$!
   read_port "$W/pf" PORT
   : >"$W/log"
 }
-stop() { kill "$STUB_PID" 2>/dev/null || true; wait "$STUB_PID" 2>/dev/null || true; STUB_PID=""; }
+stop() {
+  kill "$STUB_PID" 2>/dev/null || true; wait "$STUB_PID" 2>/dev/null || true; STUB_PID=""
+  [ ! -e "$W/sleep.cap" ] || { bad "the sleep shim was called more than 200 times: a loop that should have ended did not"; rm -f "$W/sleep.cap"; }
+}
 # start2 / stop2: a second stub (the "proxy" that must receive nothing); its log is $W/log2, its port PORT2
 start2() {
   rm -f "$W/pf2" "$W/log2"; mkfifo "$W/pf2"
@@ -792,6 +800,13 @@ g_wait() {
   expect_rc 5; expect_in err "pr-wait: stopped by a command that failed (exit 3)"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 1
   fin
 
+  case_ "the suite's sleep shim: a wait that does not end stops after 200 pauses, and the case is told"
+  sc '.statuses=[{id:1,context:$ctx,status:"pending"}]'; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 100000
+  expect_rc 5; expect_in err "sleep shim: more than 200 pauses"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 201
+  [ -e "$W/sleep.cap" ] && ok || bad "the sleep shim left no marker"
+  rm -f "$W/sleep.cap"; fin
+
   case_ "pr-wait: a red context is exit 1 and an error is exit 5: the codes differ"
   sc '.statuses=[{id:1,context:"ci / ci-ok (pull_request)",status:"failure"}]'; start
   run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 1; stop
@@ -1193,6 +1208,21 @@ g_merge() {
   expect_rc 6; expect_in err "after 5 retries"; expect_in err "merged (merge commit $SHA2)"; expect_not_in out "merged "
   stop; sc "$R | .fail=[{match:\"GET /repos/o/r/pulls/7$\",code:500,message:\"down\",skip:6}]"; start
   M --context "$CTX"; expect_rc 1; expect_in err "HTTP 405 after 5 retries, and the PR cannot be read again (HTTP 500: down); every merge request was answered 405"
+  stop
+
+  case_ "a read that fails while the PR is checked again before a retry says that the merge requests were sent and every one was answered 405 (exit 1)"
+  sc "$R | .fail=[{match:\"GET /repos/o/r/pulls/7$\",code:500,message:\"down\",skip:1}]"; start
+  M --context "$CTX"; expect_rc 1; expect_in err 'pr-merge: HTTP 500: down; 1 merge request(s) were sent and every one was answered 405 "try again later"'
+  expect_count '^POST .*/merge ' 1; stop
+  sc "$R | .fail=[{match:\"GET /repos/o/r/pulls/7$\",code:500,message:\"down\",skip:3}]"; start
+  M --context "$CTX"; expect_rc 1; expect_in err 'HTTP 500: down; 3 merge request(s) were sent and every one was answered 405 "try again later"'
+  expect_count '^POST .*/merge ' 3; stop
+  sc "$R | .fail=[{match:\"GET /repos/o/r/commits/\",code:502,message:\"bad gateway\",skip:2}]"; start   # 2 requests per read: the page and the empty page
+  M --context "$CTX"; expect_rc 1; expect_in err 'HTTP 502: bad gateway; 1 merge request(s) were sent and every one was answered 405 "try again later"'
+  expect_count '^POST .*/merge ' 1; stop
+  # the note is for the checks before a retry only: an error before the first merge request has none
+  sc '.fail=[{match:"GET /repos/o/r/pulls/7$",code:500,message:"down"}]'; start
+  M --context "$CTX"; expect_rc 1; expect_in err "pr-merge: HTTP 500: down"; expect_not_in err "answered 405"; expect_count '^POST ' 0
   fin
 
   case_ "a merge request that fails at the curl level (empty reply, curl exit 52): the PR is read again, up to 6 reads, before 'not merged' is said, and then only with 'may still complete'"

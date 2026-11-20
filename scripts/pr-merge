@@ -323,9 +323,11 @@ while :; do
       attempt=$((attempt + 1))
       sleep "$delay"
       pr_checked=0 st_checked=0
+      FORGE_DIE_NOTE="$attempt merge request(s) were sent and every one was answered 405 \"try again later\""
       check_pr 1
       check_statuses
       build_payload
+      FORGE_DIE_NOTE=""
       continue
     fi
     # the retries are used up: what does the PR say now?

@@ -36,15 +36,21 @@ jq() { HOME=/nonexistent command jq "$@"; }
 # it, and would then reach every child process. Drop the attribute from everything this file sets, before
 # the first assignment. The token has a script-private name, so a caller's TOKEN is never involved.
 set +a   # "bash -p -a pr-merge" would export every assignment below
-export -n _FORGE_DONE FORGE_FAIL_CODE PROG API_RC API_CODE API_BODY API_TOTAL API _FORGE_TOKEN LIMIT MAX_PAGES STATUS_READS STATUS_PAUSE STATUSES STATUS_ERR
+export -n _FORGE_DONE FORGE_FAIL_CODE FORGE_DIE_NOTE PROG API_RC API_CODE API_BODY API_TOTAL API _FORGE_TOKEN LIMIT MAX_PAGES STATUS_READS STATUS_PAUSE STATUSES STATUS_ERR
 LIMIT=50        # Gitea caps a page at 50 by default; a lower server cap is safe because paging runs to an empty page
 MAX_PAGES=500
 STATUS_READS=3 STATUS_PAUSE=2   # reads of a commit's statuses before a count that does not add up is refused, seconds between them
 API_RC=0 API_CODE="" API_BODY="" API_TOTAL="" API="" _FORGE_TOKEN=""
 
 # die CODE MESSAGE...: print the message and exit with CODE. forge_exit CODE: exit with CODE. Every exit the
-# scripts mean to take goes through one of the two.
-die() { local code=$1; shift; echo "$PROG: $*" >&2; forge_exit "$code"; }
+# scripts mean to take goes through one of the two. FORGE_DIE_NOTE, when not empty, is added to the message of
+# every exit 1 (pr-merge sets it while it checks the PR again before a retry).
+FORGE_DIE_NOTE=""
+die() {
+  local code=$1; shift
+  if [ "$code" = 1 ] && [ -n "$FORGE_DIE_NOTE" ]; then echo "$PROG: $*; $FORGE_DIE_NOTE" >&2; else echo "$PROG: $*" >&2; fi
+  forge_exit "$code"
+}
 forge_exit() { _FORGE_DONE=1; exit "$1"; }
 # Any other exit with a code that is not 0 (a command that failed under set -e, a jq that could not run) would
 # leave the command's own code, which the table may give another meaning. It becomes FORGE_FAIL_CODE (1;
