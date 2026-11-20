@@ -218,6 +218,7 @@ g_lib() {
   stop; sc; start
   EXTRA_ENV=(CURL_HOME="$W/chome"); run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --no-checks --keep-branch; expect_rc 0
   expect_not_in err "Authorization"; expect_not_in err "> GET"
+  stop; sc; start
   EXTRA_ENV=(XDG_CONFIG_HOME="$W/xdg" CURL_HOME="$W/chome"); run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 4
   EXTRA_ENV=(X_UNUSED=1)
   expect_not_in err "Authorization"; expect_not_in err "> GET"
@@ -321,14 +322,47 @@ g_open() {
   sc; start
   printf 'x\nCo-Authored-By: Someone <a@b.c>\n\nCloses #12\n' >"$W/b5"
   run pr-open o/r --head feat --base main --title "$title" --body-file "$W/b5"; expect_rc 2; expect_in err "Co-Authored-By"
-  printf 'Generated with a tool\n\nCloses #12\n' >"$W/b5"
+  printf 'Generated with Claude Code\n\nCloses #12\n' >"$W/b5"
   run pr-open o/r --head feat --base main --title "$title" --body-file "$W/b5"; expect_rc 2; expect_in err "Generated-with"
   printf 'See https://claude.ai/code/session_abc\n\nCloses #12\n' >"$W/b5"
   run pr-open o/r --head feat --base main --title "$title" --body-file "$W/b5"; expect_rc 2; expect_in err "session link"
   printf 'plain\n' >"$W/b5"
-  run pr-open o/r --head feat --base main --title "Generated with x (#1)" --body-file "$W/b5" --promotion; expect_rc 2; expect_in err "the title"
+  run pr-open o/r --head feat --base main --title "Generated with [Claude Code] (#1)" --body-file "$W/b5" --promotion; expect_rc 2; expect_in err "the title"
   run pr-open o/r --head feat --base main --title "x claude.ai/code/session_1" --body-file "$W/b5" --promotion; expect_rc 2
   expect_no_request; fin
+
+  case_ "pr-open: attribution is matched narrowly and without case; ordinary text passes"
+  sc; start
+  for b in "GENERATED WITH [CLAUDE CODE]" "generated with claude" "CO-AUTHORED-BY: x" "  co-authored-by: x" "see https://CLAUDE.AI/code/Session_1"; do
+    printf '%s\n\nCloses #12\n' "$b" >"$W/b5"
+    run pr-open o/r --head feat --base main --title "$title" --body-file "$W/b5"; expect_rc 2
+  done
+  expect_no_request
+  printf 'Generated with protoc and a co-authored-by: note inside a line.\n\nCloses #12\n' >"$W/b5"
+  run pr-open o/r --head feat --base main --title "$title" --body-file "$W/b5"; expect_rc 0
+  fin
+
+  case_ "pr-open refuses a title that already has any of the four draft marks, any case"
+  sc; start
+  for t in "WIP: x (#12)" "[WIP] x (#12)" "Draft: x (#12)" "[Draft] x (#12)" "draft: x (#12)" "[DRAFT] x (#12)" "  [draft] x (#12)"; do
+    run pr-open o/r --head feat --base main --title "$t" --body-file "$W/body"; expect_rc 2; expect_in err "draft mark"
+  done
+  expect_no_request
+  run pr-open o/r --head feat --base main --title "Drafting a thing (#12)" --body-file "$W/body"; expect_rc 0
+  fin
+
+  case_ "pr-open --promotion refuses every closing keyword before an issue reference, anywhere in the body"
+  sc; start
+  for b in "Fixes #12" "Resolves o/r#3" "- closes #4" "close #5" "Closed #6" "fixed: #7" "RESOLVED #8" "resolve o/r#9" "fix #1" "Promote.\n\nThis also closes\n#4 for good." "Closes https://forge.test/o/r/issues/5" "see (fixes #3) in text" "Resolves https://forge.test/o/r/pulls/5"; do
+    printf '%b\n\nTail text.\n' "$b" >"$W/b4"
+    run pr-open o/r --head feat --base main --title "Promote the branch" --body-file "$W/b4" --promotion; expect_rc 2; expect_in err "closing keyword"
+  done
+  expect_no_request
+  for b in "Promote main." "This prefix #3 note, a suffix: #4, disclose 5, fixture #6" "Closes the loop; fixes later; resolve nothing." "Closes"; do
+    printf '%s\n' "$b" >"$W/b4"
+    run pr-open o/r --head feat --base main --title "Promote the branch" --body-file "$W/b4" --promotion; expect_rc 0
+  done
+  fin
 
   case_ "pr-open refuses a title that already has a WIP mark"
   sc; start
@@ -448,6 +482,30 @@ g_wait() {
   expect_in out 404
   fin
 
+  case_ "pr-wait: a closed or merged PR exits 1 at once and does not wait"
+  sc '.prs["7"].state="closed"'; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 100000; expect_rc 1; expect_in err "not open"; expect_in err "closed"
+  expect_count '/statuses' 0; stop
+  sc '.prs["7"].state="closed" | .prs["7"].merged=true'; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 100000; expect_rc 1; expect_in err "already merged"
+  expect_count '/statuses' 0; stop
+  sc '.prs["7"].state="weird"'; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 100000; expect_rc 1; expect_in err "not open"
+  stop
+  sc '.prs["7"].head_seq=["'"$SHA"'","'"$SHA"'"] | .statuses=[]'; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 4
+  fin
+
+  case_ "pr-wait: a status without a numeric id is an error (exit 1), never a guess from the list order"
+  local bad
+  for bad in '{context:"'"$A"'",status:"success"}' '{id:"9",context:"'"$A"'",status:"success"}' '{id:null,context:"'"$A"'",status:"success"}'; do
+    sc ".statuses=[{id:2,context:\"$A\",status:\"failure\"},$bad]"; start
+    run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 1; expect_in err "no numeric id"; stop
+  done
+  sc ".statuses=[{context:\"other\",status:\"failure\"},{id:1,context:\"$A\",status:\"success\"}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 0
+  fin
+
   case_ "pr-wait: usage errors exit 2 with no request"
   sc; start
   run pr-wait o/r 7 --sha "$s7"; expect_rc 2; expect_in err "context"
@@ -531,7 +589,7 @@ g_merge() {
   run pr-merge o/r 7 --sha "$SHA" --message-file "$W/missing" --context "$CTX"; expect_rc 3; expect_in err "missing"; expect_no_merge
   : >"$W/m"; run pr-merge o/r 7 --sha "$SHA" --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "empty"; expect_no_merge
   printf ' \n\n' >"$W/m"; run pr-merge o/r 7 --sha "$SHA" --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "empty"
-  for why in "fixes #12" "o/r#3 done" "Co-Authored-By: A <a@b.c>" "co-authored-by: a" "Generated with X" "see claude.ai/code/session_x"; do
+  for why in "fixes #12" "o/r#3 done" "Co-Authored-By: A <a@b.c>" "co-authored-by: a" "Generated with Claude Code" "see claude.ai/code/session_x"; do
     printf 'ok title\n\n%s\n' "$why" >"$W/m"
     run pr-merge o/r 7 --sha "$SHA" --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "the message"
   done

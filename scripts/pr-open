@@ -5,11 +5,13 @@
 #           [--ready] [--label NAME]... [--promotion]
 #
 # A draft is a title with the prefix "WIP: " (Gitea has no other draft mark); --ready leaves it off. Give
-# the title without a prefix; a title that starts with WIP: or [WIP] is refused.
+# the title without a prefix; a title that starts with WIP:, [WIP], Draft: or [Draft] (any case) is refused.
 # Unless --promotion is given the title must end with an issue reference "(#N)" or "(OWNER/REPO#N)" and
 # the last non-empty line of the body must be "Closes #N" or "Closes OWNER/REPO#N". With --promotion
-# neither is required and a body with a "Closes" line is refused. A title or body with an attribution
-# line (Co-Authored-By:, Generated with) or a session link is always refused.
+# neither is required and a body that has any closing keyword (close, closes, closed, fix, fixes, fixed,
+# resolve, resolves, resolved; any case) followed by an issue reference (#N, OWNER/REPO#N, an issue URL),
+# anywhere, is refused. A title or body with an attribution line (a Co-Authored-By: line, "Generated with
+# Claude") or a claude.ai session link is always refused.
 # --label NAME (repeatable): each name must exist exactly once among the repo's labels, or nothing is created.
 # Prints "<number> <html_url>" on one line.
 #
@@ -49,16 +51,16 @@ is_repo "$repo" || die 2 "the repo must be OWNER/REPO"
 [ -n "$body_file" ] || die 2 "--body-file is required"
 [ -f "$body_file" ] && [ -r "$body_file" ] || die 2 "the body file is missing or unreadable"
 case $title in *$'\n'*) die 2 "the title has a line break" ;; esac
-shopt -s nocasematch
-[[ $title == "WIP:"* || $title == "[WIP]"* ]] && die 2 "the title already has a WIP mark; the draft mark is added from the flags"
-shopt -u nocasematch
+! has_wip_prefix "$title" || die 2 "the title already has a draft mark (WIP:, [WIP], Draft:, [Draft]); the draft mark is added from the flags"
 
 why=$(printf '%s\n' "$title" | forbidden_text)
 [ -z "$why" ] || die 2 "refused: the title: $why"
 why=$(forbidden_text <"$body_file")
 [ -z "$why" ] || die 2 "refused: the body: $why"
 if [ "$promotion" = 1 ]; then
-  ! grep -qiE '^[[:space:]]*closes\b' "$body_file" || die 2 "refused: a promotion body must not have a Closes line"
+  ref='(#[0-9]+|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+|https?://[^[:space:]]*/(issues?|pulls?)/[0-9]+)'
+  ! tr '\n\r' '  ' <"$body_file" | grep -qiE "(^|[^[:alnum:]_])(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:space:]:]*$ref" \
+    || die 2 "refused: a promotion body must not have a closing keyword (Closes, Fixes, Resolves, ...) before an issue reference"
 else
   [[ $title =~ \(#[0-9]+\)$ || $title =~ \([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+\)$ ]] \
     || die 2 "refused: the title must end with an issue reference (#N) or (OWNER/REPO#N)"

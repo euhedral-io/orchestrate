@@ -7,7 +7,8 @@
 # name of a commit status (it may contain spaces and parentheses, e.g. "ci / ci-ok (pull_request)");
 # at least one is required. Branch protection is not looked up.
 # Every poll re-reads the PR (its head must still start with PREFIX) and every page of the head commit's
-# statuses; per context the newest status (highest id) counts. A context with no status yet or
+# statuses; per context the newest status (highest id) counts (a status of a named context without a
+# numeric id is an error, never a guess from the order of the list). A context with no status yet or
 # "pending" keeps the wait going; "success" is green; "failure", "error" or anything else (a skipped job's
 # status too) is not green. It is never green before every named context has a status.
 # --interval (default 20) is the pause between polls in seconds, --timeout (default 3600) the total wait.
@@ -16,8 +17,10 @@
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
 # must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
 #
-# Exit codes: 0 every named context is success; 1 a named context is not green (it is printed), or an
-#             HTTP or network error; 2 usage error; 3 head moved (the PR's head no longer starts with
+# A PR that is closed or merged ends the wait at once (exit 1, with the state).
+#
+# Exit codes: 0 every named context is success; 1 a named context is not green (it is printed), the PR is
+#             closed or merged, a status has no numeric id, or an HTTP or network error; 2 usage error; 3 head moved (the PR's head no longer starts with
 #             PREFIX); 4 timeout (the contexts still missing or pending are printed).
 set -euo pipefail
 PROG="pr-wait"
@@ -52,13 +55,17 @@ forge_init
 start=$SECONDS
 while :; do
   api_ok GET "/repos/$repo/pulls/$pr"
+  state=$(jq -r '.state // ""' <<<"$API_BODY")
+  merged=$(jq -r '.merged // false' <<<"$API_BODY")
+  [ "$merged" = false ] || die 1 "the PR is already merged; there is nothing to wait for"
+  [ "$state" = open ] || die 1 "the PR is not open (state '$state'); there is nothing to wait for"
   head=$(jq -r '.head.sha // ""' <<<"$API_BODY")
   [[ $head =~ ^[0-9a-f]{40}$ ]] || die 1 "the PR has no readable head sha"
   [[ $head == "$sha"* ]] || die 3 "head moved: the PR head is now ${head:0:12}, not $sha"
   statuses=$(get_all "/repos/$repo/commits/$head/statuses")
   bad=0 waiting=()
   for c in "${ctxs[@]}"; do
-    st=$(ctx_state "$statuses" "$c")
+    st=$(ctx_state "$statuses" "$c") || die 1 "a status of '$c' has no numeric id, so the newest one cannot be told"
     case $st in
       success) ;;
       ""|pending) waiting+=("$c (${st:-no status yet})") ;;
