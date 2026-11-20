@@ -8,4 +8,4 @@
 - **Running:** <task> (worktree, branch, base; what it does; what happens on its report).
 - **Queue, in order:** 
 - **Waiting on the user:** 
-- **Where things are:** briefs in coord/, the log in coord/log.md, the GitLab issue project.
+- **Where things are:** briefs in coord/, the log in coord/log.md, the Gitea issue repo.

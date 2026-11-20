@@ -36,7 +36,7 @@ impl_effort=${ORCH_IMPL_EFFORT:-medium}
 review_effort=${ORCH_REVIEW_EFFORT:-high}
 # MCP servers every agent may use (space-separated server names); the rest of the session's servers,
 # plugins and skills stay out of the agent's context.
-mcp=${ORCH_AGENT_MCP:-gitlab system-arbiter}
+mcp=${ORCH_AGENT_MCP:-gitea system-arbiter openviking}
 mcp_tools=$(for s in $mcp; do printf ', mcp__%s__*' "$s"; done)
 mkdir -p "$out"
 
