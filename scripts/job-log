@@ -78,16 +78,17 @@ else
   what="run $run has no failed job"
 fi
 [ "$(jq 'length' <<<"$picked")" != 0 ] || die 1 "$what"
+while [ "${#out}" -gt 1 ] && [ "${out%/}" != "$out" ]; do out=${out%/}; done   # "link/" is the link
 [ ! -L "$out" ] || die 1 "refusing to write through a symbolic link: $out"
 [ ! -e "$out" ] || [ -d "$out" ] || die 1 "$out exists and is not a directory"
 
 # the final names of the whole set, checked before anything is written
-declare -a ids=() names=() files=()
+declare -a ids=() names=() files=() jobnames=()
 while IFS=$'\t' read -r id name; do
   is_uint "$id" || { echo "$PROG: a job has no numeric id" >&2; continue; }
   safe=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')
   [ -n "$safe" ] || safe=job
-  ids+=("$id"); names+=("$safe")
+  ids+=("$id"); names+=("$safe"); jobnames+=("$name")
 done < <(jq -r '.[] | [.id, .name] | @tsv' <<<"$picked")
 [ "${#ids[@]}" -gt 0 ] || die 1 "no job has a numeric id"
 # distinct_files MODE: fills files[]; MODE plain: jobs with equal safe names get the id appended; MODE ids:
@@ -116,7 +117,7 @@ for i in "${!ids[@]}"; do
   id=${ids[$i]} file=${files[$i]}
   api GET "/repos/$repo/actions/jobs/$id/logs"
   if [[ $API_CODE != 2* ]]; then
-    echo "$PROG: job $id: HTTP $API_CODE: $(api_message)" >&2
+    echo "$PROG: job '${jobnames[$i]}' ($id): HTTP $API_CODE: $(api_message)" >&2
     continue
   fi
   printf '%s\n' "$API_BODY" >"$file"

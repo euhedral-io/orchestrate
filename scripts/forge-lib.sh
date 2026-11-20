@@ -20,6 +20,7 @@ umask 077
 # A variable that arrives in the caller's environment keeps its export attribute when the script assigns
 # it, and would then reach every child process. Drop the attribute from everything this file sets, before
 # the first assignment. The token has a script-private name, so a caller's TOKEN is never involved.
+set +a   # SHELLOPTS=allexport in the caller's environment would export every assignment below
 export -n PROG API_RC API_CODE API_BODY API _FORGE_TOKEN LIMIT MAX_PAGES
 LIMIT=50        # Gitea caps a page at 50 by default; a lower server cap is safe because paging runs to an empty page
 MAX_PAGES=500

@@ -209,6 +209,15 @@ g_lib() {
   expect_in child.env "TOKEN=preexisting"; expect_not_in child.env "$TOKEN"
   rm -f "$W/envlog"; fin
 
+  case_ "SHELLOPTS=allexport in the caller's environment does not export the token either"
+  sc; start
+  : >"$W/envlog"
+  EXTRA_ENV=(SHELLOPTS=allexport)
+  RC=0; env HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" SHELLOPTS=allexport timeout 15 "$SCRIPTS/pr-merge" o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX" >"$W/out" 2>"$W/err" || RC=$?
+  EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 0; expect_in child.env "PATH="; expect_not_in child.env "$TOKEN"
+  rm -f "$W/envlog"; fin
+
   case_ "curl never reads a curlrc (-v in ~/.curlrc, \$CURL_HOME or \$XDG_CONFIG_HOME would print the Authorization header)"
   sc; start
   mkdir -p "$W/chome" "$W/xdg"
@@ -478,7 +487,7 @@ g_wait() {
   case_ "the stub refuses statuses of a ref it does not know (the pins above rest on it)"
   sc; start
   run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 0
-  RC=0; curl -s -o /dev/null -w '%{http_code}' -H "Authorization: token $TOKEN" "http://127.0.0.1:$PORT/api/v1/repos/o/r/commits/feat/statuses" >"$W/out" || RC=$?
+  RC=0; "$REAL_CURL" -q --noproxy '*' -s -o /dev/null -w '%{http_code}' -H @<(printf 'Authorization: token %s\n' "$TOKEN") "http://127.0.0.1:$PORT/api/v1/repos/o/r/commits/feat/statuses" >"$W/out" || RC=$?
   expect_in out 404
   fin
 
@@ -905,7 +914,7 @@ g_joblog() {
 
   case_ "job-log: an unreadable log is skipped when another was written; all unreadable exits 1"
   jsc 'del(.logs["12"])'; start; rm -rf "$out"
-  run job-log o/r 5 --out "$out"; expect_rc 0; expect_in err "HTTP 404"; [ -f "$out/5-build__x86__test.log" ] && ok || bad "no build log"
+  run job-log o/r 5 --out "$out"; expect_rc 0; expect_in err "HTTP 404"; expect_in err "job 'docs'"; [ -f "$out/5-build__x86__test.log" ] && ok || bad "no build log"
   stop
   jsc '.logs={}'; start; rm -rf "$out"
   run job-log o/r 5 --out "$out"; expect_rc 1
@@ -930,7 +939,7 @@ g_joblog() {
   jsc; start; rm -rf "$out" "$W/real" "$W/victim" "$W/dirlink"
   mkdir "$W/real"; ln -s "$W/real" "$W/dirlink"
   run job-log o/r 5 --out "$W/dirlink"; expect_rc 1; expect_in err "symbolic link"; expect_in err "$W/dirlink"
-  [ -z "$(ls "$W/real")" ] && ok || bad "wrote through the directory link: $(ls "$W/real")"
+  [ -z "$(find "$W/real" -mindepth 1)" ] && ok || bad "wrote through the directory link: $(find "$W/real" -mindepth 1)"
   expect_count '/logs' 0
   mkdir "$out"; printf 'keep\n' >"$W/victim"; ln -s "$W/victim" "$out/5-docs.log"
   run job-log o/r 5 --out "$out"; expect_rc 1; expect_in err "symbolic link"; expect_in err "$out/5-docs.log"
@@ -941,6 +950,9 @@ g_joblog() {
   run job-log o/r 5 --out "$out"; expect_rc 1; expect_in err "symbolic link"; [ ! -e "$W/nonexistent-target" ] && ok || bad "a dangling link was followed"
   rm -f "$out/5-docs.log"; mkdir "$out/5-docs.log"
   run job-log o/r 5 --out "$out"; expect_rc 1; expect_in err "not a regular file"
+  run job-log o/r 5 --out "$W/dirlink/"; expect_rc 1; expect_in err "symbolic link"
+  run job-log o/r 5 --out "$W/dirlink//"; expect_rc 1; expect_in err "symbolic link"
+  [ -z "$(find "$W/real" -mindepth 1)" ] && ok || bad "wrote through the directory link: $(find "$W/real" -mindepth 1)"
   rm -rf "$out/5-docs.log"; printf 'x\n' >"$W/plainfile"
   run job-log o/r 5 --out "$W/plainfile"; expect_rc 1; expect_in err "not a directory"
   fin
