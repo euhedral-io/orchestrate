@@ -21,7 +21,7 @@ general_rules=$(dirname "$0")/../references/agent-rules.md
 name=$(printf '%s' "$ORCH_PROJECT" | tr '[:upper:]' '[:lower:]')
 # The rules every agent gets: the skill's general rules (every project), then the project's own facts.
 # Both ride in the system prompt, so they survive a compaction and no brief has to say "read RULES".
-rules_tmp=$(mktemp "${TMPDIR:-/tmp}/orchestrate-rules.XXXXXX"); trap 'rm -f "$rules_tmp"' EXIT
+rules_tmp=$(mktemp "$ORCH_COORD/.orchestrate-rules.XXXXXX"); trap 'rm -f "$rules_tmp"' EXIT
 {
   sed -n '/^<!-- agent rules start/,$p' "$general_rules" | tail -n +2 |
     sed -e "s|{{PROJECT}}|$ORCH_PROJECT|g" -e "s|{{CAP}}|$ORCH_CAP|g" -e "s|{{ISSUE_PROJECT}}|${ORCH_ISSUE_PROJECT:-euhedral/$ORCH_PROJECT}|g"

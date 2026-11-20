@@ -4,7 +4,8 @@
 #   1. ~/.config/orchestrate/<project>.env  - the per-machine config (never in the repo); the integration
 #      branch is the remote's default branch, the gate and local checks are guessed from the build files
 #   2. <work>/coord/RULES.md                - the project's own rules, a skeleton to fill with its facts
-#   3. ~/.claude/agents/<project>-*.md      - the agent types (make-agents.sh)
+#   (the four shared agent types ~/.claude/agents/orch-*.md are the same for every project: make-agent-types.sh
+#   writes them once; init.sh only checks that they exist)
 # Rerunning is safe: an existing config or RULES.md is kept as it is. Env overrides: ORCH_PROJECT (the
 # config name and, under euhedral/, the default issue project; default the repo's basename), ORCH_GATE, ORCH_LOCAL_CHECKS.
 set -euo pipefail
@@ -15,8 +16,9 @@ name=${ORCH_PROJECT:-$(basename "$root")}
 work=${1:-${XDG_DATA_HOME:-$HOME/.local/share}/orchestrate/$name}
 cfg=$HOME/.config/orchestrate/$name.env
 
-# The remote's default branch, else the current one.
-branch=$(git -C "$root" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||') || true
+# The gitea remote's default branch (origin only when there is no gitea remote), else the current one.
+remote=origin; git -C "$root" remote | grep -qx gitea && remote=gitea
+branch=$(git -C "$root" symbolic-ref --short "refs/remotes/$remote/HEAD" 2>/dev/null | sed "s|^$remote/||") || true
 [ -n "$branch" ] || branch=$(git -C "$root" branch --show-current)
 
 # Gate (the coordinator's, at the merge) and local checks (an implementer's, before a push), by build system.
@@ -86,7 +88,9 @@ case $wts in "$root"/*)
   fi ;;
 esac
 
-"$here/make-agents.sh"
+if [ ! -e "${ORCH_AGENTS_DIR:-$HOME/.claude/agents}/orch-implementer.md" ]; then
+  echo "the shared agent types are missing: run $here/make-agent-types.sh once (the same four types serve every project)"
+fi
 echo "issue project: ${ORCH_ISSUE_PROJECT:-euhedral/$name}"
-echo "next: fill $rules with $name's facts and rerun make-agents.sh; check $cfg; then new-task.sh <task>"
+echo "next: fill $rules with $name's facts and then new-task.sh <task> (its brief ends with the rules block that brief-rules.sh renders from RULES.md)"; echo "(check $cfg too)"
 echo "(the first agent file in a new ~/.claude/agents may need a Claude Code restart before the types are listed)"

@@ -17,9 +17,24 @@ orch_load() {
   : "${ORCH_WORKTREES:=$ORCH_REPO/.claude/worktrees}"; : "${ORCH_BRANCH_PREFIX:=arch/}"
   : "${ORCH_INTEGRATION_BRANCH:=main}"; : "${ORCH_INTEGRATION_WORKTREE:=$ORCH_REPO}"
   : "${ORCH_AGENT_SUFFIX:=$(whoami)}"; : "${ORCH_CAP:=2}"
+  # the model keys are read only by the retired make-agents.sh; the shared orch-* types take theirs from make-agent-types.sh
   : "${ORCH_IMPL_MODEL:=sonnet}"; : "${ORCH_REVIEW_MODEL:=opus}"
   : "${ORCH_ISSUE_PROJECT:=euhedral/${ORCH_PROJECT:-$(basename "$ORCH_REPO")}}"
   export ORCH_ISSUE_PROJECT ORCH_LOCAL_CHECKS ORCH_AGENT_MCP
   export ORCH_REPO ORCH_WORK ORCH_SCRATCH ORCH_COORD ORCH_TARGETS ORCH_WORKTREES ORCH_BRANCH_PREFIX ORCH_INTEGRATION_BRANCH ORCH_INTEGRATION_WORKTREE ORCH_AGENT_SUFFIX ORCH_CAP ORCH_IMPL_MODEL ORCH_REVIEW_MODEL ORCH_GATE ORCH_DEPLOY ORCH_HEAVY_PREFIX ORCH_PROJECT
   ORCH_PROJECT=${ORCH_PROJECT:-$(basename "$ORCH_REPO")}
+}
+
+# orch_fill TEMPLATE KEY=VALUE...: print the template with every {{KEY}} replaced by VALUE, in the order given
+# (so list a value that may hold text like {{X}} last). Pure bash: no sed, so a value may hold any character, and
+# no temp file. The template's trailing newline is kept.
+orch_fill() {
+  local s k v out rest kv
+  s=$(cat -- "$1"; printf x); s=${s%x}; shift
+  for kv in "$@"; do
+    k=${kv%%=*}; v=${kv#*=}; out=""; rest=$s
+    while [[ $rest == *"{{$k}}"* ]]; do out+=${rest%%"{{$k}}"*}$v; rest=${rest#*"{{$k}}"}; done
+    s=$out$rest
+  done
+  printf '%s' "$s"
 }
