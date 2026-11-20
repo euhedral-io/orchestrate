@@ -33,8 +33,9 @@ The scenario (JSON) holds:
                     The stub checks head_commit_id against the PR's current head (409 "head out of date") and
                     answers 405 for a title with a work-in-progress prefix, as Gitea does.
   merge_no_effect   true: a 200 merge leaves the PR unmerged
-  fail              [{match: regex over "METHOD /path", code, message(, skip, count)}]  forced error replies; the
-                    first skip matching requests are answered normally, then count of them (all, if no count) fail
+  fail              [{match: regex over "METHOD /path", code, message(, skip, count, body)}]  forced replies; the
+                    first skip matching requests are answered normally, then count of them (all, if no count) get
+                    code with {"message": message}, or with body (any JSON) when it is given
   merge_applies     true: a merge answered with an error code (or no answer) has been applied all the same
   lands_after       K: a merge that was not applied by its answer shows as merged at the K-th read of the PR after
                     the merge request (1 = the first read)
@@ -155,7 +156,7 @@ class H(BaseHTTPRequestHandler):
                 state["fail_n"][k] = seen + 1
                 if seen < fl.get("skip", 0) or ("count" in fl and seen >= fl.get("skip", 0) + fl["count"]):
                     continue
-                return self.send(fl["code"], {"message": fl.get("message", "forced failure")})
+                return self.send(fl["code"], fl["body"] if "body" in fl else {"message": fl.get("message", "forced failure")})
         if method == "GET" and path == "/user":
             return self.send(200, S["user_raw"] if "user_raw" in S else {"login": S["user"]})
         m = re.match(r"^/repos/([^/]+)/([^/]+)$", path)

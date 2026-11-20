@@ -33,19 +33,25 @@
 # field default_branch); the merge itself goes ahead.
 # A 405 whose message says to try again later is retried (5 times, 3 s apart); before every retry the PR
 # is read again, refusals 2-6 and 8 are run again, and the delete decision and the payload are rebuilt (the
-# branch's protection is read again; a PR that has become merged meanwhile is exit 1: this call has no 2xx
+# branch's protection is read again; a PR that has become merged meanwhile is exit 6: this call has no 2xx
 # answer). After the last retry the PR is read once more and the message says whether it is merged and what
-# mergeable says (exit 3, or 1 when it is merged). Any other 405 (not open, not allowed, checks not
-# successful, ...) is printed and refused, and so is a 409 (the head moved).
-# After a 2xx the PR is re-read: it must say merged; the merge commit sha is printed.
-# Any other answer to the merge request (403, 404, 500, 502, ...) or no answer (timeout, reset) leaves the
-# outcome open: the forge may have merged before it failed (when it deletes the branch, for one). The PR is
-# read again and the message says "the PR is merged (<sha>)" or "the PR is not merged at this read"; exit 1
-# either way. After a 5xx answer or a curl failure other than 6 and 7 (could not resolve, could not connect:
-# nothing was sent), e.g. a timeout or reset (28, 52, 56), the merge may still be running: the PR is read up
-# to 6 times, 5 s apart (the last read about 25 s after the answer), until it says merged; if it never does
-# the message says "not merged at the last read, but the merge may still complete" and the caller must read
-# the PR again before doing anything else.
+# mergeable says (exit 3; 6 when it is merged; 1 when it cannot be read). Any other 405 (not open, not
+# allowed, checks not successful, ...) is printed and refused, and so is a 409 (the head moved).
+# After a 2xx the PR is read again (up to 6 times, 5 s apart, until it says merged): it must say merged, have
+# a merge commit sha and still have BRANCH as its base; then "merged <sha>" is printed (exit 0). A PR that
+# cannot be read, does not say merged or has no sha is exit 6 with the code the merge request answered; a PR
+# merged into another base (re-pointed between the last check and the merge) is exit 6 with a message in
+# capitals that names the base it was merged into.
+# An answer that is not 2xx, 405 or 409 (403, 404, 500, 502, ...), or no answer (timeout, reset, no status),
+# leaves the outcome open: the forge may have merged before it failed (when it deletes the branch, for one).
+# The PR is read again and the message says "the PR is merged (<sha>)", "the PR is not merged at this read"
+# or that it cannot be read; exit 6 in every case. After a 5xx answer or a curl failure other than 6 and 7,
+# e.g. a timeout or reset (28, 52, 56), the merge may still be running: the PR is read up to 6 times, 5 s
+# apart (the last read about 25 s after the answer), until it says merged; if it never does the message
+# says "not merged at the last read, but the merge may still complete". A read counts only when the reply is
+# an object whose merged field is true or false. Curl exit 6 or 7 (could not resolve, could not connect) on
+# the merge request means it was not sent: exit 1.
+# Exit 6 always means: read the PR before doing anything else; never send the merge again blindly.
 #
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
@@ -125,7 +131,7 @@ esac
 LABELS_JQ='def label_names: if type == "array" and all(.[]; type == "object" and (.name | type) == "string") then [.[].name | gsub("^\\s+|\\s+$"; "") | ascii_downcase] else error("labels") end;'
 
 # check_pr [AGAIN]: read the PR and run refusals 2-6 on it. With AGAIN (a retry) a PR that has become merged
-# exits 1: this call has no 2xx answer, so it does not report success.
+# exits 6: this call has no 2xx answer, so it does not report success.
 pull="" head="" head_ref="" base_ref="" head_repo=""
 check_pr() {
   local again=${1:-0} state merged title draft names_pr names_issue rc=0 mc
@@ -137,7 +143,7 @@ check_pr() {
   if [ "$merged" != false ]; then
     if [ "$again" = 1 ]; then
       mc=$(jq -r '.merge_commit_sha // "unknown"' <<<"$pull")
-      die 1 "the PR is merged now (merge commit $mc), but no merge answer of this call said so: it was merged by someone else or by an earlier request"
+      die 6 "the PR is merged now (merge commit $mc), but no merge answer of this call said so: it was merged by someone else or by an earlier request; read the PR before doing anything else"
     fi
     refuse "the PR is already merged"
   fi
@@ -232,7 +238,7 @@ check_pr
 
 # 7 the message: read once; what is checked is what is sent (the trailing newlines are kept)
 [ -f "$msg_file" ] && [ -r "$msg_file" ] || refuse "the message file is missing"
-msg=$(cat -- "$msg_file"; printf x) || refuse "the message file cannot be read"
+msg=$(cat -- "$msg_file" && printf x) || refuse "the message file cannot be read"
 msg=${msg%x}
 [ -n "$(printf '%s' "$msg" | tr -d '[:space:]')" ] || refuse "the message file is empty"
 why=$(printf '%s' "$msg" | issue_ref_text)
@@ -245,25 +251,38 @@ check_statuses
 
 build_payload
 
-# open_outcome DESCRIPTION UNCERTAIN: the merge request ended in something that is no 2xx, no 405 and no 409.
-# The PR is read again (UNCERTAIN=1: up to REREADS times, REREAD_DELAY apart, while it says not merged) and the
-# script ends with exit 1 and a message that says merged (<sha>) or not merged at the read.
+# read_merged: read the PR once more. PR_MERGED is true or false when the reply is an object whose merged field
+# is a boolean, else "" with PR_READ_ERR saying why; PR_BODY is the reply.
+PR_MERGED="" PR_READ_ERR="" PR_BODY=""
+read_merged() {
+  api_raw GET "/repos/$repo/pulls/$pr"
+  PR_BODY=$API_BODY PR_MERGED=""
+  PR_READ_ERR=$(api_error_text)
+  [ -z "$PR_READ_ERR" ] || return 0
+  PR_MERGED=$(jq -r 'if type == "object" and (.merged | type) == "boolean" then (.merged | tostring) else "" end' <<<"$PR_BODY" 2>/dev/null) || PR_MERGED=""
+  [ -n "$PR_MERGED" ] || PR_READ_ERR="the reply is not a pull request with a true or false merged field"
+}
+
+# open_outcome DESCRIPTION UNCERTAIN: the merge request was sent and ended in something that is no 2xx, no 405 and
+# no 409, or in no answer. The PR is read again (UNCERTAIN=1: up to REREADS times, reread_delay apart, while it
+# does not say merged) and the script ends with exit 6 and a message that says merged (<sha>), not merged at the
+# read, or that the PR cannot be read.
 open_outcome() {
   local what=$1 uncertain=$2 n=0 mc="" reads=1
   [ "$uncertain" = 1 ] && reads=$REREADS
   while :; do
     n=$((n + 1))
-    api_raw GET "/repos/$repo/pulls/$pr"
-    if [ "$API_RC" != 0 ] || [[ $API_CODE != 2* ]]; then
-      [ "$n" -lt "$reads" ] || die 1 "$what, and the PR cannot be read again: the outcome is unknown; read the PR before doing anything else"
-    elif [ "$(jq -r '.merged // false' <<<"$API_BODY" 2>/dev/null)" = true ]; then
-      mc=$(jq -r '.merge_commit_sha // "unknown"' <<<"$API_BODY")
-      die 1 "$what; the PR is merged ($mc); this call saw no 2xx answer"
+    read_merged
+    if [ "$PR_MERGED" = true ]; then
+      mc=$(jq -r '.merge_commit_sha // "unknown"' <<<"$PR_BODY")
+      die 6 "$what; the PR is merged ($mc), but no answer of this call said so: read the PR before doing anything else"
     elif [ "$n" -ge "$reads" ]; then
-      if [ "$uncertain" = 1 ]; then
-        die 1 "$what; the PR is not merged at the last read ($n reads), but the merge may still complete: read the PR again before doing anything else"
+      if [ -z "$PR_MERGED" ]; then
+        die 6 "$what, and the PR cannot be read again ($PR_READ_ERR): the outcome is unknown; read the PR before doing anything else"
+      elif [ "$uncertain" = 1 ]; then
+        die 6 "$what; the PR is not merged at the last read ($n reads), but the merge may still complete: read the PR again before doing anything else"
       fi
-      die 1 "$what; the PR is not merged at this read"
+      die 6 "$what; the PR is not merged at this read: read the PR again before doing anything else"
     fi
     sleep "$reread_delay"
   done
@@ -275,11 +294,12 @@ while :; do
   api_raw POST "/repos/$repo/pulls/$pr/merge" "$PAYLOAD"
   if [ "$API_RC" != 0 ]; then
     case $API_RC in
-      6|7) open_outcome "the merge request failed (curl exit $API_RC)" 0 ;;
+      # could not resolve the host, could not connect: the request never left this machine
+      6|7) die 1 "cannot send the merge request (curl exit $API_RC); this request was not sent" ;;
       *) open_outcome "the merge request failed (curl exit $API_RC)" 1 ;;
     esac
   fi
-  [[ $API_CODE =~ ^[0-9]{3}$ ]] || die 1 "the forge sent no HTTP status"
+  [[ $API_CODE =~ ^[0-9]{3}$ ]] || open_outcome "the forge sent no HTTP status for the merge request" 1
   [[ $API_CODE == 405 ]] || break
   msg_405=$(api_message)
   if [[ $msg_405 == *"try again later"* || $API_BODY == *"try again later"* ]]; then
@@ -292,10 +312,11 @@ while :; do
       continue
     fi
     # the retries are used up: what does the PR say now?
-    api_ok GET "/repos/$repo/pulls/$pr"
-    now=$(jq -r 'if .merged == true then "merged (merge commit \(.merge_commit_sha // "unknown"))" else "not merged" end + ", mergeable: " + (if .mergeable == null then "unknown" else (.mergeable | tostring) end)' <<<"$API_BODY" 2>/dev/null || echo "unreadable")
-    if [[ $now == merged* ]]; then
-      die 1 "HTTP 405 after $attempt retries, and the PR is $now now, but no merge answer of this call said so"
+    read_merged
+    [ -n "$PR_MERGED" ] || die 1 "HTTP 405 after $attempt retries, and the PR cannot be read again ($PR_READ_ERR); every merge request was answered 405"
+    now=$(jq -r 'if .merged then "merged (merge commit \(.merge_commit_sha // "unknown"))" else "not merged" end + ", mergeable: " + (if .mergeable == null then "unknown" else (.mergeable | tostring) end)' <<<"$PR_BODY")
+    if [ "$PR_MERGED" = true ]; then
+      die 6 "HTTP 405 after $attempt retries, and the PR is $now now, but no merge answer of this call said so: read the PR before doing anything else"
     fi
     echo "$PROG: refused: HTTP 405: ${msg_405:-no message in the reply}; after $attempt retries the PR is $now" >&2
     exit 3
@@ -315,8 +336,24 @@ if [[ $API_CODE != 2* ]]; then
   esac
 fi
 
-api_ok GET "/repos/$repo/pulls/$pr"
-[ "$(jq -r '.merged // false' <<<"$API_BODY")" = true ] || die 1 "the merge call succeeded but the PR does not say merged"
-mc=$(jq -r '.merge_commit_sha // ""' <<<"$API_BODY")
-[ -n "$mc" ] || die 1 "the PR is merged but has no merge commit sha"
+# a 2xx: the PR must say merged, with a merge commit, into BRANCH (read up to REREADS times, as above)
+code=$API_CODE n=0
+while :; do
+  n=$((n + 1))
+  read_merged
+  [ "$PR_MERGED" != true ] || break
+  if [ "$n" -ge "$REREADS" ]; then
+    if [ -z "$PR_MERGED" ]; then
+      die 6 "the merge request answered $code, and the PR cannot be read again ($PR_READ_ERR, $n reads): read the PR before doing anything else"
+    fi
+    die 6 "the merge request answered $code, but the PR does not say merged ($n reads): read the PR before doing anything else"
+  fi
+  sleep "$reread_delay"
+done
+mc=$(jq -r 'if (.merge_commit_sha | type) == "string" then .merge_commit_sha else "" end' <<<"$PR_BODY")
+[ -n "$mc" ] || die 6 "the merge request answered $code and the PR says merged, but it has no merge commit sha: read the PR before doing anything else"
+now_base=$(jq -r 'if (.base.ref | type) == "string" then .base.ref else "" end' <<<"$PR_BODY")
+if [ "$now_base" != "$want_base" ]; then
+  die 6 "THE PR WAS MERGED INTO '${now_base:-an unknown branch}', NOT INTO '$want_base' (merge commit $mc): it was re-pointed after the last check; repair that branch before doing anything else"
+fi
 printf 'merged %s\n' "$mc"

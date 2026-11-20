@@ -974,16 +974,16 @@ g_merge() {
   done
   fin
 
-  case_ "a merge answered 409 is a refusal (3), other merge errors exit 1 with status and message"
+  case_ "a merge answered 409 is a refusal (3), other merge errors exit 6 with status and message"
   sc '.merge_replies=[[409,"head commit does not match"]]'; start
   M --context "$CTX"; expect_rc 3; expect_in err "HTTP 409: head commit does not match"; expect_count '^POST .*/merge ' 1; stop
   sc '.merge_replies=[[500,"internal"]]'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "HTTP 500: internal"
+  M --context "$CTX"; expect_rc 6; expect_in err "HTTP 500: internal"
   fin
 
-  case_ "a merge the forge accepts but the PR does not show exits 1"
+  case_ "a merge the forge accepts but the PR does not show exits 6"
   sc '.merge_no_effect=true'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "does not say merged"
+  M --context "$CTX"; expect_rc 6; expect_in err "does not say merged"
   fin
 
   case_ "refusal 7: a status of a named context without a numeric id is a refusal, never a guess from the list order"
@@ -1032,9 +1032,9 @@ g_merge() {
   M --context "$CTX"; expect_rc 3; expect_in err "final"; expect_count '^POST .*/merge ' 2; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 3; expect_count '^GET /api/v1/repos/o/r/issues/7/labels' 3
   fin
 
-  case_ "a retry on a PR that has become merged meanwhile is not success (exit 1, the state is said)"
+  case_ "a retry on a PR that has become merged meanwhile is not success (exit 6, the state is said)"
   sc "$R | .after_merge={\"1\":{prs:{\"7\":{merged:true,state:\"closed\",merge_commit_sha:\"$SHA2\"}}}}"; start
-  M --context "$CTX"; expect_rc 1; expect_in err "merged now"; expect_in err "$SHA2"; expect_not_in out "merged "; expect_count '^POST .*/merge ' 1
+  M --context "$CTX"; expect_rc 6; expect_in err "merged now"; expect_in err "$SHA2"; expect_not_in out "merged "; expect_count '^POST .*/merge ' 1
   fin
 
   case_ "after the last retry the PR is read again: not merged and mergeable, or merged"
@@ -1050,22 +1050,24 @@ g_merge() {
   expect_rc 3; expect_in err "after 5 retries the PR is not merged, mergeable: unknown"; stop
   sc "$R | .after_merge={\"6\":{prs:{\"7\":{merged:true,state:\"closed\",merge_commit_sha:\"$SHA2\"}}}}"; start
   M --context "$CTX"
-  expect_rc 1; expect_in err "after 5 retries"; expect_in err "merged (merge commit $SHA2)"; expect_not_in out "merged "
+  expect_rc 6; expect_in err "after 5 retries"; expect_in err "merged (merge commit $SHA2)"; expect_not_in out "merged "
+  stop; sc "$R | .fail=[{match:\"GET /repos/o/r/pulls/7$\",code:500,message:\"down\",skip:6}]"; start
+  M --context "$CTX"; expect_rc 1; expect_in err "HTTP 405 after 5 retries, and the PR cannot be read again (HTTP 500: down); every merge request was answered 405"
   fin
 
   case_ "a merge request that fails at the curl level (empty reply, curl exit 52): the PR is read again, up to 6 reads, before 'not merged' is said, and then only with 'may still complete'"
   sc '.merge_replies=[[0,""]]'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "curl exit 52"; expect_in err "the PR is not merged at the last read (6 reads), but the merge may still complete"
+  M --context "$CTX"; expect_rc 6; expect_in err "curl exit 52"; expect_in err "the PR is not merged at the last read (6 reads), but the merge may still complete"
   expect_not_in err "at this read"; expect_not_in out "merged"
   expect_count '^POST .*/merge ' 1; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 7; stop
   sc '.merge_replies=[[0,"applied"]]'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "curl exit 52"; expect_in err "the PR is merged ($MC)"; expect_in err "no 2xx"; expect_not_in out "merged"
+  M --context "$CTX"; expect_rc 6; expect_in err "curl exit 52"; expect_in err "the PR is merged ($MC)"; expect_in err "no answer of this call said so"; expect_not_in out "merged"
   expect_count '^POST .*/merge ' 1; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2; stop
   sc '.merge_replies=[[0,"later"]] | .lands_after=3'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "the PR is merged ($MC)"; expect_not_in err "not merged"
+  M --context "$CTX"; expect_rc 6; expect_in err "the PR is merged ($MC)"; expect_not_in err "not merged"
   expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 4; stop
   sc '.merge_replies=[[0,"applied"]] | .fail=[{match:"GET /repos/o/r/pulls/7$",code:500,message:"nope",skip:1}]'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "the outcome is unknown"; expect_not_in err "not merged"; expect_not_in out "merged"
+  M --context "$CTX"; expect_rc 6; expect_in err "the outcome is unknown"; expect_not_in err "not merged"; expect_not_in out "merged"
   fin
 
   case_ "a merge request that times out (curl exit 28) or is reset (56) is an open outcome too"
@@ -1075,43 +1077,89 @@ g_merge() {
     printf '#!/usr/bin/env bash\ncase "$*" in *"-X POST"*"/merge"*) exit %s ;; esac\nexec "%s" "$@"\n' "$code" "$REAL_CURL" >"$W/bin3/curl"; chmod +x "$W/bin3/curl"
     sc; start
     EXTRA_ENV=(PATH="$W/bin3:$W/bin:$PATH0"); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
-    expect_rc 1; expect_in err "curl exit $code"; expect_in err "may still complete"; expect_not_in err "at this read"
+    expect_rc 6; expect_in err "curl exit $code"; expect_in err "may still complete"; expect_not_in err "at this read"
     expect_count '^POST .*/merge ' 0; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 7; stop   # the shim ate the request: one read before it, 6 after
   done
   fin
 
-  case_ "curl exit 6 and 7 (could not resolve, could not connect) mean nothing was sent: one re-read says not merged at this read"
+  case_ "curl exit 6 and 7 (could not resolve, could not connect) on the merge request mean it was not sent: exit 1, no re-read"
   for code in 6 7; do
     printf '#!/usr/bin/env bash\ncase "$*" in *"-X POST"*"/merge"*) exit %s ;; esac\nexec "%s" "$@"\n' "$code" "$REAL_CURL" >"$W/bin3/curl"; chmod +x "$W/bin3/curl"
     sc; start
     EXTRA_ENV=(PATH="$W/bin3:$W/bin:$PATH0"); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
-    expect_rc 1; expect_in err "curl exit $code"; expect_in err "the PR is not merged at this read"; expect_not_in err "may still complete"
-    expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2; stop
+    expect_rc 1; expect_in err "cannot send the merge request (curl exit $code); this request was not sent"; expect_not_in err "may still complete"
+    expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 1; expect_not_in out "merged"; stop
   done
   fin
 
-  case_ "after a merge request was sent, any answer but 2xx, 405 and 409 leads to a re-read and says merged (<sha>) or not merged at this read"
+  case_ "after a 2xx the PR is read again, up to 6 times: a read that fails or is no pull request says the merge request answered 2xx, exit 6"
+  sc '.fail=[{match:"GET /repos/o/r/pulls/7$",code:502,message:"bad gateway",skip:1}]'; start
+  M --context "$CTX"; expect_rc 6; expect_in err "the merge request answered 200, and the PR cannot be read again (HTTP 502: bad gateway, 6 reads)"
+  expect_not_in out "merged"; expect_count '^POST .*/merge ' 1; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 7; expect_sleeps "5 5 5 5 5"; stop
+  sc '.fail=[{match:"GET /repos/o/r/pulls/7$",code:200,message:"proxy page",skip:1}]'; start
+  M --context "$CTX"; expect_rc 6; expect_in err "the merge request answered 200, and the PR cannot be read again (the reply is not a pull request with a true or false merged field"
+  expect_not_in out "merged"; stop
+  sc '.fail=[{match:"GET /repos/o/r/pulls/7$",code:502,message:"bad gateway",skip:1,count:2}]'; start
+  M --context "$CTX"; expect_rc 0; expect_in out "merged $MC"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 4; expect_sleeps "5 5"; stop
+  sc '.merge_no_effect=true'; start
+  M --context "$CTX"; expect_rc 6; expect_in err "the merge request answered 200, but the PR does not say merged (6 reads)"; expect_not_in out "merged"
+  fin
+
+  case_ "an open outcome counts a re-read only when merged is true or false: a 2xx reply that is no pull request is a failed read"
+  for b in '{message:"proxy page"}' '{merged:"true"}' '{merged:null}' '[1]'; do
+    sc ".merge_replies=[[403,\"nope\"]] | .merge_applies=true | .fail=[{match:\"GET /repos/o/r/pulls/7$\",code:200,body:$b,skip:1}]"; start
+    M --context "$CTX"; expect_rc 6; expect_in err "the outcome is unknown"; expect_not_in err "not merged"; expect_not_in out "merged"; stop
+  done
+  fin
+
+  case_ "a PR that merged into another base than --base (re-pointed between the last check and the merge) is exit 6, loudly"
+  sc '.after_merge={"1":{prs:{"7":{base_ref:"release"}}}}'; start
+  M --context "$CTX"; expect_rc 6; expect_in err "THE PR WAS MERGED INTO 'release', NOT INTO 'main' (merge commit $MC)"; expect_not_in out "merged"
+  fin
+
+  case_ "a merged PR without a merge commit sha after a 2xx is exit 6"
+  sc '.after_merge={"1":{prs:{"7":{merge_commit_sha:null}}}}'; start
+  M --context "$CTX"; expect_rc 6; expect_in err "has no merge commit sha"; expect_not_in out "merged"
+  fin
+
+  case_ "no HTTP status in the merge answer is an open outcome (exit 6), and the PR is read again"
+  printf '#!/usr/bin/env bash\ncase "$*" in *"-X POST"*"/merge"*) printf "{}\\n\\nxyz"; exit 0 ;; esac\nexec "%s" "$@"\n' "$REAL_CURL" >"$W/bin3/curl"; chmod +x "$W/bin3/curl"
+  sc; start
+  EXTRA_ENV=(PATH="$W/bin3:$W/bin:$PATH0"); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 6; expect_in err "the forge sent no HTTP status for the merge request"; expect_in err "may still complete"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 7
+  fin
+
+  case_ "the message file is read with an error check: a failed read is a refusal, never a shorter message"
+  mkdir -p "$W/bin7"
+  printf '#!/usr/bin/env bash\ncase "$*" in *m-cat*) printf "partial"; exit 1 ;; esac\nexec "%s" "$@"\n' "$(type -P cat)" >"$W/bin7/cat"; chmod +x "$W/bin7/cat"
+  printf 'Merge the change\n' >"$W/m-cat"
+  sc; start
+  EXTRA_ENV=(PATH="$W/bin7:$W/bin:$PATH0"); run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/m-cat" --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 3; expect_in err "the message file cannot be read"; expect_no_merge
+  fin
+
+  case_ "after a merge request was sent, any answer but 2xx, 405 and 409 leads to a re-read, says merged (<sha>) or not merged at this read, and exits 6"
   sc '.merge_replies=[[403,"branch protected"]] | .merge_applies=true'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "HTTP 403: branch protected"; expect_in err "the PR is merged ($MC)"; expect_not_in err "not merged"; expect_not_in out "merged"
+  M --context "$CTX"; expect_rc 6; expect_in err "HTTP 403: branch protected"; expect_in err "the PR is merged ($MC)"; expect_not_in err "not merged"; expect_not_in out "merged"
   expect_count '^POST .*/merge ' 1; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2; stop
   for code in 403 404 422; do
     sc ".merge_replies=[[$code,\"nope\"]]"; start
-    M --context "$CTX"; expect_rc 1; expect_in err "HTTP $code: nope"; expect_in err "the PR is not merged at this read"; expect_not_in err "may still complete"
+    M --context "$CTX"; expect_rc 6; expect_in err "HTTP $code: nope"; expect_in err "the PR is not merged at this read"; expect_not_in err "may still complete"
     expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2; stop
   done
   for code in 500 502 504; do
     sc ".merge_replies=[[$code,\"gateway\"]]"; start
-    M --context "$CTX"; expect_rc 1; expect_in err "HTTP $code: gateway"; expect_in err "the PR is not merged at the last read (6 reads), but the merge may still complete"; expect_not_in err "at this read"
+    M --context "$CTX"; expect_rc 6; expect_in err "HTTP $code: gateway"; expect_in err "the PR is not merged at the last read (6 reads), but the merge may still complete"; expect_not_in err "at this read"
     expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 7; stop
   done
   sc '.merge_replies=[[502,"gateway"]] | .lands_after=2'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "HTTP 502: gateway"; expect_in err "the PR is merged ($MC)"; expect_not_in err "not merged"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 3
+  M --context "$CTX"; expect_rc 6; expect_in err "HTTP 502: gateway"; expect_in err "the PR is merged ($MC)"; expect_not_in err "not merged"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 3
   stop
   sc '.merge_replies=[[500,"boom"]] | .merge_applies=true'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "the PR is merged ($MC)"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2
+  M --context "$CTX"; expect_rc 6; expect_in err "the PR is merged ($MC)"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2
   stop
   sc '.merge_replies=[[403,"nope"]] | .fail=[{match:"GET /repos/o/r/pulls/7$",code:500,message:"x",skip:1}]'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "HTTP 403: nope"; expect_in err "the outcome is unknown"; expect_not_in err "not merged"
+  M --context "$CTX"; expect_rc 6; expect_in err "HTTP 403: nope"; expect_in err "the outcome is unknown"; expect_not_in err "not merged"
   fin
 
   case_ "a head that moved after the checks: the forge's 409 is a refusal (exit 3)"
