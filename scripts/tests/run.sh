@@ -18,10 +18,16 @@ root=${FORGE_TEST_DIR:-$HOME/.cache}
 mkdir -p "$root"
 W=$(mktemp -d "$root/forge-scripts-test.XXXXXX")
 STUB_PID=""
-cleanup() { [ -z "$STUB_PID" ] || kill "$STUB_PID" 2>/dev/null || true; rm -rf "$W"; }
+STUB2_PID=""
+cleanup() {
+  [ -z "$STUB_PID" ] || kill "$STUB_PID" 2>/dev/null || true
+  [ -z "$STUB2_PID" ] || kill "$STUB2_PID" 2>/dev/null || true
+  rm -rf "$W"
+}
 trap cleanup EXIT
 trap 'echo "run.sh: stopped by a failing command at line $LINENO" >&2' ERR
 REAL_CURL=$(command -v curl)
+REAL_JQ=$(command -v jq)
 TOKEN="tok$RANDOM$RANDOM-sEcReT$RANDOM"
 SHA=$(printf 'a%.0s' {1..40})
 SHA2=$(printf 'b%.0s' {1..40})
@@ -31,9 +37,17 @@ mkdir -p "$W/bin" "$W/home"
 cat >"$W/bin/curl" <<SHIM
 #!/usr/bin/env bash
 { printf 'ARGV:'; printf ' %q' "\$@"; echo; } >>"$W/curl.args"
+[ ! -e "$W/envlog" ] || env >>"$W/child.env"
 exec "$REAL_CURL" "\$@"
 SHIM
-chmod +x "$W/bin/curl"
+# the jq shim records its environment on request and fails when an argument holds \$JQ_FAIL_ON
+cat >"$W/bin/jq" <<SHIM
+#!/usr/bin/env bash
+[ ! -e "$W/envlog" ] || env >>"$W/child.env"
+if [ -n "\${JQ_FAIL_ON:-}" ]; then for a in "\$@"; do case \$a in *"\$JQ_FAIL_ON"*) exit 5 ;; esac; done; fi
+exec "$REAL_JQ" "\$@"
+SHIM
+chmod +x "$W/bin/curl" "$W/bin/jq"
 printf 'OTHER=1\nGITEA_AGENTS_TOKEN=%s\n' "$TOKEN" >"$W/env"
 chmod 600 "$W/env"
 printf 'Merge the change\n\nIt does a thing.\n' >"$W/msg"
@@ -59,7 +73,7 @@ BASE='{user:"agents",
 # sc FILTER: the base scenario with a jq filter applied
 sc() { jq -n --arg sha "$SHA" --arg ctx "$CTX" "$BASE | ${1:-.}" >"$W/scn.json"; }
 start() {
-  rm -f "$W/pf" "$W/log" "$W/curl.args" "$W/out" "$W/err"; : >"$W/curl.args"
+  rm -f "$W/pf" "$W/log" "$W/curl.args" "$W/out" "$W/err" "$W/child.env"; : >"$W/curl.args"
   mkfifo "$W/pf"
   STUB_TOKEN=$TOKEN python3 -I "$here/forge_stub.py" "$W/scn.json" "$W/pf" "$W/log" &
   STUB_PID=$!
@@ -67,6 +81,15 @@ start() {
   : >"$W/log"
 }
 stop() { kill "$STUB_PID" 2>/dev/null || true; wait "$STUB_PID" 2>/dev/null || true; STUB_PID=""; }
+# start2 / stop2: a second stub (the "proxy" that must receive nothing); its log is $W/log2, its port PORT2
+start2() {
+  rm -f "$W/pf2" "$W/log2"; mkfifo "$W/pf2"
+  STUB_TOKEN=$TOKEN python3 -I "$here/forge_stub.py" "$W/scn.json" "$W/pf2" "$W/log2" &
+  STUB2_PID=$!
+  read -r PORT2 <"$W/pf2"
+  : >"$W/log2"
+}
+stop2() { kill "$STUB2_PID" 2>/dev/null || true; wait "$STUB2_PID" 2>/dev/null || true; STUB2_PID=""; }
 # run NAME ARGS...: RC, $W/out, $W/err
 run() {
   local name=$1; shift
@@ -152,6 +175,44 @@ g_lib() {
   expect_not_in curl.args "Authorization"
   expect_not_in curl.args "token "
   fin
+
+  case_ "a TOKEN, _FORGE_TOKEN or API exported by the caller never lets the token reach a child's environment"
+  sc; start
+  : >"$W/envlog"
+  EXTRA_ENV=(TOKEN=preexisting _FORGE_TOKEN=preexisting API=preexisting API_CODE=x API_BODY=y LIMIT=7)
+  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX"; expect_rc 0
+  EXTRA_ENV=(X_UNUSED=1)
+  expect_in child.env "TOKEN=preexisting"; expect_in child.env "PATH="
+  expect_not_in child.env "$TOKEN"
+  : >"$W/child.env"; EXTRA_ENV=(TOKEN=preexisting _FORGE_TOKEN=preexisting API=preexisting)
+  run pr-open o/r --head feat --base main --title "Add thing (#12)" --body-file "$W/body" --label bug; expect_rc 0
+  EXTRA_ENV=(X_UNUSED=1)
+  expect_in child.env "TOKEN=preexisting"; expect_not_in child.env "$TOKEN"
+  rm -f "$W/envlog"; fin
+
+  case_ "curl never reads a curlrc (-v in ~/.curlrc, \$CURL_HOME or \$XDG_CONFIG_HOME would print the Authorization header)"
+  sc; start
+  mkdir -p "$W/chome" "$W/xdg"
+  printf -- '-v\n' >"$W/home/.curlrc"; printf -- '-v\n' >"$W/chome/.curlrc"; printf -- '-v\n' >"$W/xdg/curlrc"
+  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX"; expect_rc 0
+  expect_not_in err "Authorization"; expect_not_in err "> GET"
+  stop; sc; start
+  EXTRA_ENV=(CURL_HOME="$W/chome"); run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --no-checks --keep-branch; expect_rc 0
+  expect_not_in err "Authorization"; expect_not_in err "> GET"
+  EXTRA_ENV=(XDG_CONFIG_HOME="$W/xdg" CURL_HOME="$W/chome"); run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 4
+  EXTRA_ENV=(X_UNUSED=1)
+  expect_not_in err "Authorization"; expect_not_in err "> GET"
+  [ "$(grep -c '^ARGV: -q --noproxy \\\* ' "$W/curl.args")" = "$(grep -c '^ARGV:' "$W/curl.args")" ] && ok || bad "a curl call does not start with -q --noproxy '*': $(head -c 300 "$W/curl.args")"
+  rm -f "$W/home/.curlrc"; fin
+
+  case_ "no proxy from the environment ever sees a request"
+  sc; start; start2
+  EXTRA_ENV=(http_proxy="http://127.0.0.1:$PORT2" https_proxy="http://127.0.0.1:$PORT2" HTTPS_PROXY="http://127.0.0.1:$PORT2" ALL_PROXY="http://127.0.0.1:$PORT2" all_proxy="http://127.0.0.1:$PORT2" HTTP_PROXY="http://127.0.0.1:$PORT2")
+  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX"; expect_rc 0
+  EXTRA_ENV=(X_UNUSED=1)
+  [ ! -s "$W/log2" ] && ok || bad "the proxy got: $(head -c 200 "$W/log2")"
+  [ -s "$W/log" ] && ok || bad "the forge got no request"
+  stop2; fin
 
   case_ "a wrong token: HTTP status and message, exit 1, no token printed"
   sc; start

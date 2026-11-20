@@ -7,16 +7,23 @@
 #   - reads the token: key GITEA_AGENTS_TOKEN of ~/gitea/.env. FORGE_ENV_FILE replaces that path and
 #     exists for the tests only. The file must be a regular file owned by you with mode 0600 or 0400;
 #   - sends the token only in a header curl reads from a process substitution, so it is never in an
-#     argument list, and never prints it;
+#     argument list, and never prints it; no variable of this file is exported;
+#   - runs curl with -q as its first argument (no ~/.curlrc, $CURL_HOME or XDG curlrc: a "-v" or "--trace"
+#     there would print the Authorization header) and with --noproxy '*' (the forge is local; a proxy from
+#     the environment must never see the token). This wrapper is the only place that calls curl;
 #   - api / api_ok / get_all: one call, one paged list. A failed call prints the HTTP status and the
 #     reply's message field (never headers) and exits 1.
 case $- in *x*) echo "${PROG:-forge}: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
 case ${SHELLOPTS:-} in *xtrace*) echo "${PROG:-forge}: refusing to run with xtrace (SHELLOPTS): it would print the token" >&2; exit 2 ;; esac
 umask 077
 
+# A variable that arrives in the caller's environment keeps its export attribute when the script assigns
+# it, and would then reach every child process. Drop the attribute from everything this file sets, before
+# the first assignment. The token has a script-private name, so a caller's TOKEN is never involved.
+export -n PROG API_CODE API_BODY API _FORGE_TOKEN LIMIT MAX_PAGES
 LIMIT=50        # Gitea caps a page at 50 by default; a lower server cap is safe because paging runs to an empty page
 MAX_PAGES=500
-API_CODE="" API_BODY="" API="" TOKEN=""
+API_CODE="" API_BODY="" API="" _FORGE_TOKEN=""
 
 # die CODE MESSAGE...
 die() { local code=$1; shift; echo "$PROG: $*" >&2; exit "$code"; }
@@ -48,21 +55,21 @@ forge_init() {
   [ "$mode" = 600 ] || [ "$mode" = 400 ] || die 2 "token file must be mode 0600 or 0400 (is $mode)"
   [ "$(stat -c %u "$tf")" = "$(id -u)" ] || die 2 "token file must be owned by you"
   [ "$(grep -c -- "^${key}=" "$tf" || true)" -le 1 ] || die 2 "the key $key appears more than once in the token file"
-  TOKEN=$(sed -n "s/^${key}=//p" "$tf" | head -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")
-  [ -n "$TOKEN" ] || die 2 "no token found in the token file"
-  case $TOKEN in *[[:space:]]*) die 2 "the token contains white space" ;; esac
+  _FORGE_TOKEN=$(sed -n "s/^${key}=//p" "$tf" | head -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")
+  [ -n "$_FORGE_TOKEN" ] || die 2 "no token found in the token file"
+  case $_FORGE_TOKEN in *[[:space:]]*) die 2 "the token contains white space" ;; esac
 }
 
-hdr() { printf 'Authorization: token %s\n' "$TOKEN"; }
+hdr() { printf 'Authorization: token %s\n' "$_FORGE_TOKEN"; }
 
 # api METHOD PATH [JSON]: one call. Sets API_CODE and API_BODY. A network failure exits 1.
 api() {
   local out rc=0
   if [ $# -ge 3 ]; then
-    out=$(curl -sS --max-time 60 -X "$1" -H @<(hdr) -H 'Accept: application/json' -H 'Content-Type: application/json' \
+    out=$(curl -q --noproxy '*' -sS --max-time 60 -X "$1" -H @<(hdr) -H 'Accept: application/json' -H 'Content-Type: application/json' \
       --data-binary @- -w '\n%{http_code}' "$API$2" <<<"$3") || rc=$?
   else
-    out=$(curl -sS --max-time 60 -X "$1" -H @<(hdr) -H 'Accept: application/json' \
+    out=$(curl -q --noproxy '*' -sS --max-time 60 -X "$1" -H @<(hdr) -H 'Accept: application/json' \
       -w '\n%{http_code}' "$API$2" </dev/null) || rc=$?
   fi
   [ "$rc" = 0 ] || die 1 "cannot talk to the forge (curl exit $rc)"
