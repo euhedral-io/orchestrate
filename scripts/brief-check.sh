@@ -2,12 +2,14 @@
 # brief-check.sh: a Claude Code PreToolUse hook (in ~/.claude/settings.json, on Agent|Task, beside
 # designer-gate.sh tool). The shared orch-* agent types carry only the general rules; the project's rules ride
 # in the brief. This hook refuses a launch of an orch-* type whose prompt lacks the rules block that
-# brief-rules.sh prints (its marker line starts "<!-- orch-rules "), and says to render the brief with
+# brief-rules.sh prints (its marker line starts "<!-- orch-rules "), or whose block is cut off (no end marker
+# "<!-- /orch-rules -->") or differs from what was rendered (the marker's sha is of the lines between the two
+# markers; no env lookup needed), and says to render the brief with
 # new-task.sh or new-brief.sh. Every other agent type passes untouched, so does a message to a running agent
 # (SendMessage is another tool), and a Workflow script is not checked: pass it rendered briefs.
-# Optional, off by default: ORCH_BRIEF_CHECK_SHA=1 also refuses a prompt whose marker sha differs from the
+# Optional, off by default: ORCH_BRIEF_CHECK_SHA=1 also refuses a prompt whose marker rules= differs from the
 # sha256 of that project's current RULES.md (stale rules; ORCH_CONFIG_DIR, default ~/.config/orchestrate,
-# holds <project>.env, which names ORCH_COORD or ORCH_WORK).
+# holds <project>.env, found case-insensitively, which names ORCH_COORD or ORCH_WORK).
 # Deny-only: it reads the hook's JSON on stdin, prints nothing unless it denies, and never fails the call on
 # its own errors (no jq, broken JSON, an unreadable file): a broken check must not block ordinary agents.
 set -u
@@ -27,17 +29,23 @@ deny() {
 
 marker=$(printf '%s\n' "$prompt" | grep -m1 '^<!-- orch-rules ' || true)
 [ -n "$marker" ] || deny "the prompt has no project rules block (the line <!-- orch-rules project=... sha=... -->)."
+printf '%s\n' "$prompt" | grep -qx '<!-- /orch-rules -->' || deny "the project rules block has no end marker (<!-- /orch-rules -->): it was cut off."
+psha=$(printf '%s' "$marker" | sed -n 's/.* sha=\([0-9a-f]*\) .*/\1/p')
+bsha=$(printf '%s\n' "$prompt" | awk '/^<!-- orch-rules /{f=1;next} /^<!-- \/orch-rules -->$/{exit} f' |
+  awk 'NF{while(n>0){print "";n--}print;next}{n++}' | sha256sum 2>/dev/null | cut -d' ' -f1)
+[ -n "$bsha" ] || exit 0
+[ "$bsha" = "$psha" ] || deny "the rules block in the prompt is not the one that was rendered (truncated, summarised or edited)."
 
 if [ "${ORCH_BRIEF_CHECK_SHA:-}" = 1 ]; then
   project=$(printf '%s' "$marker" | sed -n 's/.* project=\([A-Za-z0-9_.-]*\) .*/\1/p')
-  psha=$(printf '%s' "$marker" | sed -n 's/.* sha=\([0-9a-f]*\) .*/\1/p')
-  [ -n "$project" ] && [ -n "$psha" ] || exit 0
-  cfg=${ORCH_CONFIG_DIR:-$HOME/.config/orchestrate}/$project.env
-  [ -r "$cfg" ] || exit 0
+  rsha=$(printf '%s' "$marker" | sed -n 's/.* rules=\([0-9a-f]*\) .*/\1/p')
+  [ -n "$project" ] && [ -n "$rsha" ] || exit 0
+  cfg=""; for f in "${ORCH_CONFIG_DIR:-$HOME/.config/orchestrate}"/*.env; do n=${f##*/}; if [ "${n,,}" = "${project,,}.env" ]; then cfg=$f; break; fi; done
+  [ -n "$cfg" ] && [ -r "$cfg" ] || exit 0
   coord=$( (. "$cfg" >/dev/null 2>&1; printf '%s' "${ORCH_COORD:-${ORCH_WORK:+$ORCH_WORK/coord}}") ) || exit 0
   [ -n "$coord" ] && [ -r "$coord/RULES.md" ] || exit 0
   cur=$(sha256sum -- "$coord/RULES.md" 2>/dev/null | cut -d' ' -f1)
   [ -n "$cur" ] || exit 0
-  [ "$cur" = "$psha" ] || deny "the rules block is stale: $project's RULES.md has changed since the brief was rendered."
+  [ "$cur" = "$rsha" ] || deny "the rules block is stale: $project's RULES.md has changed since the brief was rendered."
 fi
 exit 0

@@ -1,5 +1,7 @@
 {{PROJECT}}: **design `{{TASK}}`**. Agent name `{{AGENT}}`. Worktree `{{WORKTREE}}`, branch `{{BRANCH}}` (on {{BASE}}). Scratch: `{{SCRATCH}}`. This brief is also at `{{BRIEF}}`: re-read it (the project's rules are at its end) and your `NOTES.md` after a context compaction.
 
+(The worktree and branch above exist only if `new-task.sh {{TASK}}` was run first; a design brief needs it.)
+
 ## The problem
 (what the user wants to be true; why the current code does not do it)
 

@@ -114,16 +114,47 @@ group_gate() {
 
 group_check() {
   CUR=check
-  local chk="$S/brief-check.sh" marker='<!-- orch-rules project=demo sha=0000 -->'
+  local chk="$S/brief-check.sh" body bsha good
+  # mkblock PROJECT BODY RULES_SHA: a block as brief-rules.sh prints it, with the body's real sha
+  mkblock() {
+    local h
+    h=$(printf '%s\n' "$2" | awk 'NF{while(n>0){print "";n--}print;next}{n++}' | sha256sum | cut -d' ' -f1)
+    printf '## x rules\n<!-- orch-rules project=%s sha=%s rules=%s -->\n%s\n<!-- /orch-rules -->\n' "$1" "$h" "$3" "$2"
+  }
+  body=$(printf 'Project demo. Agent cap 3. Issues: euhedral/demo.\n\n%s\n\nLast line.' "$RULES_BODY")
+  good=$(mkblock demo "$body" "$(printf '%064d' 1)")
   runin -- bash "$chk" < <(hook Agent orch-runner s1 "do the job")
   denied && ok || bad "an orch-* launch without the block must be denied"
   has "$W/out" "new-brief.sh"
   [ "$RC" = 0 ] && ok || bad "a denial exits 0 (the decision is in the JSON)"
   runin -- bash "$chk" < <(hook Task orch-implementer s1 "do the job")
   denied && ok || bad "the Task tool name is checked too"
-  runin -- bash "$chk" < <(hook Agent orch-reviewer s1 "$(printf 'review it\n%s\nrules' "$marker")")
-  [ ! -s "$W/out" ] && ok || bad "an orch-* launch with the block must pass"
-  runin -- bash "$chk" < <(hook Agent orch-reviewer s1 "quote: $marker mid-line only")
+  runin -- bash "$chk" < <(hook Agent orch-reviewer s1 "$(printf 'review it\n%s' "$good")")
+  [ ! -s "$W/out" ] && ok || bad "an intact block must pass"
+  runin -- bash "$chk" < <(hook Agent orch-reviewer s1 "$(printf 'review it\n%s\nmore text after the block' "$good")")
+  [ ! -s "$W/out" ] && ok || bad "text after the block must pass"
+  runin -- bash "$chk" < <(hook Agent orch-reviewer s1 "$(printf 'review it\n%s' "$good" | sed 's/^Last line\.$/Last lin/')")
+  denied && ok || bad "an edited body must be denied"
+  has "$W/out" "not the one that was rendered"
+  runin -- bash "$chk" < <(hook Agent orch-reviewer s1 "$(printf 'review it\n%s' "$good" | head -n 4)")
+  denied && ok || bad "a truncated block (no end marker) must be denied"
+  has "$W/out" "end marker"
+  # a body "x" under a marker with a correct old-style sha (the sha of RULES.md): refused
+  runin "$CFG" -- bash "$S/brief-rules.sh"
+  local oldsha; oldsha=$(sha256sum "$W/work/coord/RULES.md" | cut -d' ' -f1)
+  runin -- bash "$chk" < <(hook Agent orch-reviewer s1 "$(printf '<!-- orch-rules project=demo sha=%s -->\nx\n<!-- /orch-rules -->' "$oldsha")")
+  denied && ok || bad "body x with an old-style sha must be denied"
+  # the real block from brief-rules.sh passes; the same block cut after the first rules line does not
+  runin "$CFG" -- bash "$S/brief-rules.sh"
+  cp "$W/out" "$W/block"
+  runin -- bash "$chk" < <(hook Agent orch-runner s1 "job
+$(cat "$W/block")")
+  [ ! -s "$W/out" ] && ok || bad "the block brief-rules.sh prints must pass"
+  runin -- bash "$chk" < <(hook Agent orch-runner s1 "job
+$(sed '$d' "$W/block" | sed '$d')
+<!-- /orch-rules -->")
+  denied && ok || bad "a block missing its last rules line must be denied"
+  runin -- bash "$chk" < <(hook Agent orch-reviewer s1 "quote: <!-- orch-rules project=demo mid-line only")
   denied && ok || bad "the marker must start a line"
   runin -- bash "$chk" < <(hook Agent general-purpose s1 "no block")
   [ ! -s "$W/out" ] && ok || bad "a non-orch type must pass"
@@ -137,26 +168,29 @@ group_check() {
   [ ! -s "$W/out" ] && [ "$RC" = 0 ] && ok || bad "broken JSON must pass silently"
   runin PATH="$W/emptybin" -- /usr/bin/bash "$chk" < <(hook Agent orch-runner s1 "no block")
   [ ! -s "$W/out" ] && [ "$RC" = 0 ] && ok || bad "no jq must pass silently"
-  # the optional stale-sha check
-  local real m_ok m_bad
-  runin "$CFG" -- bash "$S/brief-rules.sh"
-  real=$(sed -n 's/.* sha=\([0-9a-f]*\) .*/\1/p' "$W/out")
-  m_ok="<!-- orch-rules project=demo sha=$real -->"
-  m_bad="<!-- orch-rules project=demo sha=$(printf '%064d' 7) -->"
-  runin -- bash "$chk" < <(hook Agent orch-runner s1 "$m_bad")
-  [ ! -s "$W/out" ] && ok || bad "the sha check is off by default"
-  runin ORCH_BRIEF_CHECK_SHA=1 ORCH_CONFIG_DIR="$W/cfg" -- bash "$chk" < <(hook Agent orch-runner s1 "$m_bad")
-  denied && ok || bad "a stale sha must be denied when the check is on"
+  # the optional staleness check against RULES.md
+  local stale fresh
+  stale=$(mkblock demo "$body" "$(printf '%064d' 7)")
+  fresh=$(mkblock demo "$body" "$oldsha")
+  runin -- bash "$chk" < <(hook Agent orch-runner s1 "$stale")
+  [ ! -s "$W/out" ] && ok || bad "the staleness check is off by default"
+  runin ORCH_BRIEF_CHECK_SHA=1 ORCH_CONFIG_DIR="$W/cfg" -- bash "$chk" < <(hook Agent orch-runner s1 "$stale")
+  denied && ok || bad "stale rules must be denied when the check is on"
   has "$W/out" "stale"
-  runin ORCH_BRIEF_CHECK_SHA=1 ORCH_CONFIG_DIR="$W/cfg" -- bash "$chk" < <(hook Agent orch-runner s1 "$m_ok")
-  [ ! -s "$W/out" ] && ok || bad "the current sha must pass"
-  runin ORCH_BRIEF_CHECK_SHA=1 ORCH_CONFIG_DIR="$W/cfg" -- bash "$chk" < <(hook Agent orch-runner s1 "<!-- orch-rules project=nosuch sha=$(printf '%064d' 7) -->")
+  runin ORCH_BRIEF_CHECK_SHA=1 ORCH_CONFIG_DIR="$W/cfg" -- bash "$chk" < <(hook Agent orch-runner s1 "$fresh")
+  [ ! -s "$W/out" ] && ok || bad "current rules must pass"
+  # the env file is found whatever its case (OneLattice.env)
+  cp "$W/cfg/demo.env" "$W/cfg/Mixed.env"
+  runin ORCH_BRIEF_CHECK_SHA=1 ORCH_CONFIG_DIR="$W/cfg" -- bash "$chk" < <(hook Agent orch-runner s1 "$(mkblock mixed "$body" "$(printf '%064d' 7)")")
+  denied && ok || bad "an env file with another case must still be found"
+  runin ORCH_BRIEF_CHECK_SHA=1 ORCH_CONFIG_DIR="$W/cfg" -- bash "$chk" < <(hook Agent orch-runner s1 "$(mkblock nosuch "$body" "$(printf '%064d' 7)")")
   [ ! -s "$W/out" ] && ok || bad "an unknown project must pass (the check never fails on its own errors)"
+  rm -f "$W/cfg/Mixed.env"
 }
 
 group_render() {
   CUR=render
-  local sha rules last
+  local sha bsha rules last
   # orch_fill
   printf 'a {{A}} b {{A}} c {{B}} d {{NONE}}\n' > "$W/tpl"
   runin -- bash -c '. "$1/lib.sh"; orch_fill "$2" "A=x & y | z \ w" "B={{A}}"' _ "$S" "$W/tpl"
@@ -166,7 +200,9 @@ group_render() {
   eq "$RC" 0
   eq "$(sed -n 1p "$W/out")" "## demo's rules (every one applies)"
   sha=$(sha256sum "$W/work/coord/RULES.md" | cut -d' ' -f1)
-  eq "$(sed -n 2p "$W/out")" "<!-- orch-rules project=demo sha=$sha -->"
+  bsha=$(sed -n '3,$p' "$W/out" | sed '$d' | awk 'NF{while(n>0){print "";n--}print;next}{n++}' | sha256sum | cut -d' ' -f1)
+  eq "$(sed -n 2p "$W/out")" "<!-- orch-rules project=demo sha=$bsha rules=$sha -->"
+  eq "$(tail -n 1 "$W/out")" "<!-- /orch-rules -->"
   eq "$(sed -n 3p "$W/out")" "Project demo. Agent cap 3. Issues: euhedral/demo."
   has "$W/out" "$RULES_BODY"
   hasnt "$W/out" "# demo: the project's own rules"
@@ -183,15 +219,16 @@ group_render() {
     eq "$(cat "$W/out")" "$f"
     check "$kind brief exists" test -s "$f"
     hasnt "$f" "{{"
-    has "$f" "<!-- orch-rules project=demo sha=$sha -->"
+    has "$f" "<!-- orch-rules project=demo sha=$bsha rules=$sha -->"
     has "$f" "$RULES_BODY"
     has "$f" "t-$kind-abc"
     case $(sed -n 1p "$f") in *"$f"*"re-read it"*) ok ;; *) bad "$kind brief: line 1 must name its copy $f and say re-read it" ;; esac
-    eq "$(tail -n 1 "$f")" "Last line."
+    eq "$(tail -n 2 "$f" | head -n 1)" "Last line."
+    eq "$(tail -n 1 "$f")" "<!-- /orch-rules -->"
     runin "$CFG" -- bash "$S/new-brief.sh" "$kind" "t-$kind"
     [ "$RC" != 0 ] && ok || bad "an existing brief must not be overwritten"
   done
-  has "$W/work/coord/t-review-review-brief.md" "git diff main..origin/arch/t-review"
+  has "$W/work/coord/t-review-review-brief.md" "git fetch gitea && git diff gitea/main..gitea/arch/t-review"
   runin "$CFG" -- bash "$S/new-brief.sh" review t-head abc1234
   has "$W/work/coord/t-head-review-brief.md" "main..abc1234"
   runin "$CFG" -- bash "$S/new-brief.sh" bogus t-x
@@ -202,7 +239,7 @@ group_render() {
   f=$W/work/coord/t-impl-brief.md
   check "worktree made" test -d "$W/repo/.claude/worktrees/t-impl"
   hasnt "$f" "{{"
-  has "$f" "<!-- orch-rules project=demo sha=$sha -->"
+  has "$f" "<!-- orch-rules project=demo sha=$bsha rules=$sha -->"
   has "$f" "$RULES_BODY"
   case $(sed -n 1p "$f") in *"$f"*"re-read it"*"NOTES.md"*) ok ;; *) bad "implementer brief: line 1 must name its copy and say re-read" ;; esac
   hasnt "$f" "Never close an issue or change its claim labels"

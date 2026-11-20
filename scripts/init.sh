@@ -16,8 +16,9 @@ name=${ORCH_PROJECT:-$(basename "$root")}
 work=${1:-${XDG_DATA_HOME:-$HOME/.local/share}/orchestrate/$name}
 cfg=$HOME/.config/orchestrate/$name.env
 
-# The remote's default branch, else the current one.
-branch=$(git -C "$root" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||') || true
+# The gitea remote's default branch (origin only when there is no gitea remote), else the current one.
+remote=origin; git -C "$root" remote | grep -qx gitea && remote=gitea
+branch=$(git -C "$root" symbolic-ref --short "refs/remotes/$remote/HEAD" 2>/dev/null | sed "s|^$remote/||") || true
 [ -n "$branch" ] || branch=$(git -C "$root" branch --show-current)
 
 # Gate (the coordinator's, at the merge) and local checks (an implementer's, before a push), by build system.
