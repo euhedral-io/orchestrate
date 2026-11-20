@@ -3,31 +3,34 @@
 #
 #   pr-wait OWNER/REPO PR --sha PREFIX --context C [--context C]... [--timeout S] [--interval S]
 #
-# PREFIX is the start (at least 7 hex digits) of the head sha you expect. Each --context is the exact
-# name of a commit status (it may contain spaces and parentheses, e.g. "ci / ci-ok (pull_request)");
-# at least one is required. Branch protection is not looked up.
-# Every poll re-reads the PR (its head must still start with PREFIX) and every page of the head commit's
-# statuses; per context the newest status (highest id) counts (a status of a named context without a
-# numeric id is an error, never a guess from the order of the list). A context with no status yet or
-# "pending" keeps the wait going; "success" is green; "failure", "error" or anything else (a skipped job's
-# status too) is not green. It is never green before every named context has a status.
-# --interval (default 20, at least 1) is the pause between polls in seconds, --timeout (default 3600) the
-# total wait.
+# PREFIX is the start (7 to 40 hex digits, any case) of the head sha you expect. Each --context is the
+# exact name of a commit status, case included (it may contain spaces and parentheses, e.g.
+# "ci / ci-ok (pull_request)"); at least one is required. Branch protection is not looked up.
+# Every poll re-reads the PR and every page of the head commit's statuses. A PR that is closed or merged
+# ends the wait at once (exit 1, with the state); a head that no longer starts with PREFIX ends it with exit 3.
+# Per context the newest status (highest id) counts; a status of a named context without a numeric id ends
+# the wait at once (exit 1), as the newest one cannot be told. A context with no status yet or "pending"
+# keeps the wait going; "success" is green; "failure", "error" or anything else (a skipped job's status too)
+# is not green and ends the wait at once (exit 1, each such context named). It is never green before every
+# named context has a status; when all are success, "all N context(s) are success on <sha>" is printed.
+# --interval (default 20, at least 1) is the pause between polls in seconds, --timeout (default 3600; 0: one
+# poll) the total wait; at the timeout the contexts still missing or pending are printed (exit 4).
 # An HTTP or network error, a reply that is not what it should be, or a list of statuses that does not add up
 # (see below) is not a verdict about the CI: the poll is repeated until the timeout, and only then does the
 # script end, with exit code 5 and the last error. The exception: an answer 400, 401, 403, 404, 410 or 422 to
 # the read of the PR (a bad token, no access, no such PR) ends the script at once with exit 5 and that
 # answer. Curl errors, 408, 429 and 5xx on any read, and a 404 on the statuses read (a sha just pushed), are
-# retried. The statuses of the head commit are requested with
-# sort=leastindex, rows with one id count once, every page must have a numeric X-Total-Count header, and the
-# number of distinct rows must equal the header of the last (empty) page; when it does not, the whole list is
-# read again, 2 s later (3 reads in all), before the poll counts as an error.
+# retried. The statuses of the head commit are requested with sort=leastindex, rows with one id count once,
+# every page must have a numeric X-Total-Count header, and the number of distinct rows must equal the header
+# of the last (empty) page; when it does not, the whole list is read again, 2 s later (3 reads in all),
+# before the poll counts as an error.
 #
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
-# must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
-#
-# A PR that is closed or merged ends the wait at once (exit 1, with the state).
+# must be a regular file of yours with mode 0600 or 0400). Needs jq and curl 7.84 or newer on PATH.
+# Runs under /bin/bash -p, which imports no shell function from the environment and ignores BASH_ENV and
+# SHELLOPTS; started as "bash pr-wait" or "sh pr-wait" it runs itself again that way. Refuses to run under
+# xtrace (bash -x).
 
 # Privileged mode (bash -p): no function is imported from the environment, and BASH_ENV, ENV and SHELLOPTS
 # are ignored. "bash pr-wait" or "sh pr-wait" starts without it, so the script first runs itself again under

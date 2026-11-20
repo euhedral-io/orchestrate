@@ -7,16 +7,18 @@
 # RUN_ID is the run's id (the number in the API, GET .../actions/runs/{run}). With --sha (the full
 # 40-hex sha) the newest run of that commit is taken (the runs list filtered by head_sha, highest id).
 # Every failed job (conclusion failure or timed_out) is written to DIR/<run-id>-<job name>.log, with
-# every character outside A-Z a-z 0-9 . _ - replaced by _. Jobs whose safe names are equal get
-# DIR/<run-id>-<safe name>-<job id>.log; if even that would give two jobs one name (a job literally
-# called "a_b-31"), every file of the run is DIR/<run-id>-<job id>-<safe name>.log, which cannot clash.
+# every character outside A-Z a-z 0-9 . _ - replaced by _ (an empty name becomes "job"). Jobs whose safe
+# names are equal get DIR/<run-id>-<safe name>-<job id>.log; if even that would give two jobs one name (a
+# job literally called "a_b-31"), every file of the run is DIR/<run-id>-<job id>-<safe name>.log, which
+# cannot clash.
 # The whole set of names is checked before anything is written, so no file of a run overwrites another file
-# of the same run. --job NAME takes the job of that exact name whatever its conclusion. The last N lines
+# of the same run. --job NAME takes every job of that exact name whatever its conclusion. The last N lines
 # (default 60) of each log are printed under a line "== <path> ==".
 # DIR is created when it is missing. It is first written out in its plain absolute form (realpath -ms: a
 # trailing "/", "/." and "//" are dropped, "." and ".." are resolved by name, links are not followed); that
 # form is what the "== <path> ==" lines print. DIR itself, and each file to be written in it, is refused when
-# it is a symbolic link (exit 1, the path is named, nothing is written). Only that last component is checked:
+# it is a symbolic link, and so is a DIR that is no directory or a file that is no regular file (exit 1, the
+# path is named, nothing is written). Only that last component is checked for a link:
 # a link in a directory above it (DIR=a/link/sub) is followed, so give a DIR whose parents you trust. A job
 # name cannot add a path component: every character outside A-Z a-z 0-9 . _ - is replaced, so no "/" is left,
 # and every file name starts with "<run-id>-".
@@ -30,7 +32,10 @@
 #
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
-# must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
+# must be a regular file of yours with mode 0600 or 0400). Needs jq and curl 7.84 or newer on PATH.
+# Runs under /bin/bash -p, which imports no shell function from the environment and ignores BASH_ENV and
+# SHELLOPTS; started as "bash job-log" or "sh job-log" it runs itself again that way. Refuses to run under
+# xtrace (bash -x).
 
 # Privileged mode (bash -p): no function is imported from the environment, and BASH_ENV, ENV and SHELLOPTS
 # are ignored. "bash job-log" or "sh job-log" starts without it, so the script first runs itself again under

@@ -4,9 +4,9 @@
 #   pr-merge OWNER/REPO PR --sha FULL_SHA --base BRANCH --message-file FILE [--keep-branch]
 #            (--context C [--context C]... | --no-checks)
 #
-# FULL_SHA is the 40-hex head sha you reviewed; BRANCH is the branch the PR must merge into (required: a PR
-# that was re-pointed after the review is refused). Each --context is the exact name of a commit status
-# that must be "success" now (one read, no waiting; same reading as pr-wait: the newest status by
+# FULL_SHA is the full 40-hex, lower-case head sha you reviewed; BRANCH is the branch the PR must merge into
+# (required: a PR that was re-pointed after the review is refused). Each --context is the exact name of a
+# commit status that must be "success" now (one read, no waiting; same reading as pr-wait: the newest status by
 # numeric id, requested with sort=leastindex, one row per id, the count checked against the X-Total-Count of
 # the last page, 3 reads 2 s apart at most; a status of a named context without a numeric id, or a count that
 # does not add up, is a refusal).
@@ -22,9 +22,9 @@
 #     is "final" (any case, white space trimmed);
 #   5 the PR's head sha is not exactly FULL_SHA;
 #   6 the PR's base branch is not BRANCH;
-#   7 FILE is missing or empty, or has an issue reference (#N, OWNER/REPO#N, !N, OWNER/REPO!N, an issue, pull
-#     or merge request URL), a Co-Authored-By: line, "Generated with [Claude" / "Generated with Claude" or a
-#     claude.ai/code/session link;
+#   7 FILE is missing, cannot be read or is empty (white space only), or has an issue reference (#N,
+#     OWNER/REPO#N, !N, OWNER/REPO!N, an issue, pull or merge request URL), a Co-Authored-By: line,
+#     "Generated with [Claude" / "Generated with Claude" or a claude.ai/code/session link;
 #   8 a named context's newest status is not success (or has none);
 #   9 the merge title built from the branch names has such a reference or attribution (a branch called fix-#12).
 # The head branch is deleted by the merge unless --keep-branch. It is kept, with one line on stderr saying
@@ -32,7 +32,7 @@
 # branch, or when any of this cannot be read (GET .../branches/<head>, field protected; GET .../repos/OWNER/REPO,
 # field default_branch); the merge itself goes ahead.
 # A 405 whose message says to try again later is retried (5 times, 3 s apart); before every retry the PR
-# is read again, refusals 2-6 and 8 are run again, and the delete decision and the payload are rebuilt (the
+# is read again, refusals 2-6, 8 and 9 are run again, and the delete decision and the payload are rebuilt (the
 # branch's protection is read again; a PR that has become merged meanwhile is exit 6: this call has no 2xx
 # answer). After the last retry the PR is read once more and the message says whether it is merged and what
 # mergeable says (exit 3; 6 when it is merged; 1 when it cannot be read). Any other 405 (not open, not
@@ -55,7 +55,10 @@
 #
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
-# must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
+# must be a regular file of yours with mode 0600 or 0400). Needs jq and curl 7.84 or newer on PATH.
+# Runs under /bin/bash -p, which imports no shell function from the environment and ignores BASH_ENV and
+# SHELLOPTS; started as "bash pr-merge" or "sh pr-merge" it runs itself again that way. Refuses to run under
+# xtrace (bash -x).
 
 # Privileged mode (bash -p): no function is imported from the environment, and BASH_ENV, ENV and SHELLOPTS
 # are ignored. "bash pr-merge" or "sh pr-merge" starts without it, so the script first runs itself again under
@@ -263,8 +266,8 @@ read_merged() {
   [ -n "$PR_MERGED" ] || PR_READ_ERR="the reply is not a pull request with a true or false merged field"
 }
 
-# open_outcome DESCRIPTION UNCERTAIN: the merge request was sent and ended in something that is no 2xx, no 405 and
-# no 409, or in no answer. The PR is read again (UNCERTAIN=1: up to REREADS times, reread_delay apart, while it
+# open_outcome DESCRIPTION UNCERTAIN: the merge request was sent and ended in something that is no 2xx, no 405
+# and no 409, or in no answer. The PR is read again (UNCERTAIN=1: up to REREADS times, reread_delay apart, while it
 # does not say merged) and the script ends with exit 6 and a message that says merged (<sha>), not merged at the
 # read, or that the PR cannot be read.
 open_outcome() {

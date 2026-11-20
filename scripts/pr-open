@@ -6,12 +6,14 @@
 #
 # A draft is a title with the prefix "WIP: " (Gitea has no other draft mark); --ready leaves it off. Give
 # the title without a prefix; a title that starts with WIP:, [WIP], Draft: or [Draft] (any case) is refused.
-# Unless --promotion is given the title must end with an issue reference "(#N)" or "(OWNER/REPO#N)" and
-# the last non-empty line of the body must be "Closes #N" or "Closes OWNER/REPO#N". With --promotion
-# neither is required and a title or body that has any closing keyword (close, closes, closed, fix, fixes,
-# fixed, resolve, resolves, resolved; any case) followed by a reference (#N, OWNER/REPO#N, !N, OWNER/REPO!N,
-# an issue or pull URL), anywhere, is refused. A title or body with an attribution line (a Co-Authored-By: line, "Generated with
-# Claude") or a claude.ai session link is always refused.
+# A title with a line break is refused. Unless --promotion is given the title must end with an issue
+# reference "(#N)" or "(OWNER/REPO#N)" and the last non-empty line of the body must be "Closes #N" or
+# "Closes OWNER/REPO#N". With --promotion neither is required and a title or body that has any closing
+# keyword (close, closes, closed, fix, fixes, fixed, resolve, resolves, resolved; any case) followed by a
+# reference (#N, OWNER/REPO#N, !N, OWNER/REPO!N, an issue, pull or merge request URL), anywhere (line breaks
+# count as spaces), is refused. A title or body with a Co-Authored-By: line, "Generated with Claude" or
+# "Generated with [Claude", or a claude.ai/code/session link (any case) is always refused. These refusals
+# are exit 2 and send nothing.
 # --label NAME (repeatable): each name must exist exactly once among the repo's labels, or nothing is created.
 # Prints "<number> <html_url>" on one line.
 # Once the request to create the PR has been sent, a timeout, a reset, a 5xx answer, no HTTP status or a 2xx
@@ -20,7 +22,10 @@
 #
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
-# must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
+# must be a regular file of yours with mode 0600 or 0400). Needs jq and curl 7.84 or newer on PATH.
+# Runs under /bin/bash -p, which imports no shell function from the environment and ignores BASH_ENV and
+# SHELLOPTS; started as "bash pr-open" or "sh pr-open" it runs itself again that way. Refuses to run under
+# xtrace (bash -x).
 
 # Privileged mode (bash -p): no function is imported from the environment, and BASH_ENV, ENV and SHELLOPTS
 # are ignored. "bash pr-open" or "sh pr-open" starts without it, so the script first runs itself again under

@@ -47,22 +47,36 @@ usage_print() {
 
 Exit codes of pr-open, pr-wait, pr-merge and job-log:
   code  script    meaning
-  0     all       success: pr-open opened the PR; pr-wait saw every named context success; pr-merge merged
-                  (the merge commit is printed); job-log wrote the log of every job it was to fetch
-  1     pr-open   HTTP or network error; a --label that is missing or ambiguous (nothing was created)
+  0     pr-open   the PR was opened ("<number> <html_url>" is printed)
+        pr-wait   every named context is success on a head that starts with PREFIX
+        pr-merge  this call merged the PR into BRANCH ("merged <merge commit sha>" is printed)
+        job-log   the log of every job it was to fetch was written
+  1     all       the script is not running under /bin/bash -p and could not run itself again under it
+        pr-open   nothing was created: an HTTP or network error before the create request (the labels), a
+                  --label that is missing or ambiguous, the create request could not be sent (curl exit 6 or 7)
+                  or was answered 4xx
         pr-wait   a named context is not green; the PR is closed or merged; a status of a named context has
                   no numeric id
-        pr-merge  HTTP or network error; the PR is not merged after a merge call answered 2xx; a merge request
-                  whose outcome this call cannot report as its own success (merged by someone else, merged
-                  after a failed answer, not merged at the last read, or may still complete)
-        job-log   HTTP or network error; no run, no failed job or no job of that name; the log of any job
-                  could not be fetched or written (the other logs are still written; every failed job is
-                  named); a symbolic link where a file or DIR would go
-  2     all       usage error, or a refused argument, title, body, token file or forge URL (nothing was sent)
-  3     pr-merge  refused: nothing was merged by this call
+        pr-merge  nothing this call sent can have merged: an HTTP or network error, or a reply that cannot be
+                  used, before the merge request; curl could not send it (exit 6 or 7); or an error after merge
+                  requests that were all answered 405 "try again later"
+        job-log   an HTTP or network error; no run, no failed job or no job of that name; a picked job whose id
+                  is no number (skipped) or whose log could not be fetched or written (the other logs are still
+                  written; each such job is named); a symbolic link, or something that is no directory or
+                  regular file, where DIR or a log would go
+  2     all       usage error; a refused argument, title, body, token file or forge URL; jq or curl not on
+                  PATH, or curl older than 7.84; xtrace (set -x); not under /bin/bash -p (nothing was sent)
+  3     pr-merge  refused: nothing was merged by this call (one line says why)
         pr-wait   the PR's head no longer starts with PREFIX
   4     pr-wait   timeout (the contexts still missing or pending are printed)
-  5     pr-wait   an HTTP or network error, or a reply that cannot be used, lasted until the timeout
+  5     pr-wait   an HTTP or network error, or a reply that cannot be used, lasted until the timeout; or the
+                  read of the PR was answered 400, 401, 403, 404, 410 or 422 (at once, without waiting)
+  6     pr-merge  a merge request was sent and the outcome is open or not confirmed: an answer that is no
+                  2xx, 405 or 409, or no answer; merged without a 2xx of this call; after a 2xx the PR cannot
+                  be read, does not say merged, has no merge commit, or was merged into another base. Read the
+                  PR before doing anything else
+        pr-open   the create request was sent and failed without a clear answer (timeout, reset, 5xx, no
+                  status, a 2xx reply without a PR number): the PR may exist; look for it before trying again
 TABLE
 }
 # need_val OPTION ARGC: usage error when an option has no value.

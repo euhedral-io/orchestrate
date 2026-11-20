@@ -169,7 +169,7 @@ g_lib() {
   for s in pr-open pr-wait pr-merge job-log; do
     RC=0; cenv "$SCRIPTS/$s" --help >"$W/out" 2>"$W/err" || RC=$?
     expect_rc 0; expect_in out "Exit codes of pr-open, pr-wait, pr-merge and job-log:"; expect_in out "$s"
-    expect_in out "5     pr-wait   an HTTP or network error"
+    expect_in out "5     pr-wait   an HTTP or network error"; expect_in out "6     pr-merge  a merge request was sent"; expect_in out "        pr-open   the create request was sent"
   done
 
   case_ "no URL anywhere exits 2"
