@@ -1,20 +1,28 @@
 #!/usr/bin/env bash
 # Tests of pr-open, pr-wait, pr-merge and job-log against a loopback stub of the Gitea API (forge_stub.py).
 #
-#   run.sh [GROUP]...        groups: lib open wait merge joblog (default: all)
+#   run.sh [GROUP]...        groups: lib open wait merge joblog sens envself (default: all)
 #
 # No test sleeps or reaches a real forge. Each case starts the stub on a free port (the port comes back
 # through a named pipe), runs a script with a made-up token in a temp env file (FORGE_ENV_FILE, mode 0600)
 # and a curl shim that records every argument list, then checks exit code, output, the stub's request log
 # and the curl argument log.
 # Environment: FORGE_SCRIPTS_DIR (the scripts under test, default: the parent directory; point it at a
-# mutated copy to see a group fail), FORGE_TEST_DIR (where the temp dir goes, default ~/.cache; never /tmp).
+# mutated copy to see a group fail), FORGE_TEST_DIR (where the temp dir goes; default $TMPDIR, else ~/.cache).
+# Every script under test and the stub run under "env -i" with PATH, HOME (a fresh directory), LANG=C.UTF-8 and
+# TMPDIR plus what the case sets; nothing else of the caller's environment reaches them.
 # shellcheck disable=SC2015,SC2016  # "A && ok || bad" is intended: ok never fails; jq programs sit in single quotes
 set -Eeuo pipefail
 case $- in *x*) echo "run.sh: do not run the tests under xtrace" >&2; exit 2 ;; esac
+# Nothing of the caller's environment may reach a case. This shell drops what it could have been given (an
+# exported function, BASH_ENV, a variable named like one of its own) and every child starts from "env -i"
+# with an allowlist (see CENV below).
+PATH0=$PATH
+while read -r _f; do unset -f "$_f"; done < <(declare -F | awk '{print $3}')
+unset _f BASH_ENV ENV FTOK ENV_OVERRIDE JQ_FAIL_ON EXTRA_ENV TOKEN ENVF FORGE_TEST_MERGE_RETRIES FORGE_TEST_MERGE_DELAY
 here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 SCRIPTS=$(readlink -f "${FORGE_SCRIPTS_DIR:-$here/..}")
-root=${FORGE_TEST_DIR:-$HOME/.cache}
+root=${FORGE_TEST_DIR:-${TMPDIR:-$HOME/.cache}}
 mkdir -p "$root"
 W=$(mktemp -d "$root/forge-scripts-test.XXXXXX")
 STUB_PID=""
@@ -28,12 +36,15 @@ trap cleanup EXIT
 trap 'echo "run.sh: stopped by a failing command at line $LINENO" >&2' ERR
 REAL_CURL=$(command -v curl)
 REAL_JQ=$(command -v jq)
-TOKEN="tok$RANDOM$RANDOM-sEcReT$RANDOM"
+FTOK="tok$RANDOM$RANDOM-sEcReT$RANDOM"
 SHA=$(printf 'a%.0s' {1..40})
 SHA2=$(printf 'b%.0s' {1..40})
 MC=$(printf 'c%.0s' {1..40})
 CTX='ci / ci-ok (pull_request)'
-mkdir -p "$W/bin" "$W/home"
+mkdir -p "$W/bin" "$W/home" "$W/tmp"
+# CENV: the only environment a script under test gets; cenv [VAR=value]... COMMAND...
+CENV=(env -i PATH="$W/bin:$PATH0" HOME="$W/home" LANG=C.UTF-8 TMPDIR="$W/tmp")
+cenv() { "${CENV[@]}" "$@"; }
 cat >"$W/bin/curl" <<SHIM
 #!/usr/bin/env bash
 { printf 'ARGV:'; printf ' %q' "\$@"; echo; } >>"$W/curl.args"
@@ -48,7 +59,7 @@ if [ -n "\${JQ_FAIL_ON:-}" ]; then for a in "\$@"; do case \$a in *"\$JQ_FAIL_ON
 exec "$REAL_JQ" "\$@"
 SHIM
 chmod +x "$W/bin/curl" "$W/bin/jq"
-printf 'OTHER=1\nGITEA_AGENTS_TOKEN=%s\n' "$TOKEN" >"$W/env"
+printf 'OTHER=1\nGITEA_AGENTS_TOKEN=%s\n' "$FTOK" >"$W/env"
 chmod 600 "$W/env"
 printf 'Merge the change\n\nIt does a thing.\n' >"$W/msg"
 printf 'Does a thing.\n\nCloses #12\n\n' >"$W/body"
@@ -73,21 +84,29 @@ BASE='{user:"agents",
  statuses:[{id:1,context:$ctx,status:"success"}]}'
 # sc FILTER: the base scenario with a jq filter applied
 sc() { jq -n --arg sha "$SHA" --arg ctx "$CTX" "$BASE | ${1:-.}" >"$W/scn.json"; }
+# read_port FIFO VAR: the stub's port, with a hang guard of 10 s (a stub that dies before it opens the pipe
+# would block a plain read for ever); an empty or unreadable answer ends the suite.
+read_port() {
+  local p
+  p=$(timeout 10 head -n 1 "$1") || p=""
+  [[ $p =~ ^[0-9]+$ ]] || { echo "run.sh: the stub did not report its port" >&2; exit 1; }
+  printf -v "$2" '%s' "$p"
+}
 start() {
   rm -f "$W/pf" "$W/log" "$W/curl.args" "$W/out" "$W/err" "$W/child.env"; : >"$W/curl.args"
   mkfifo "$W/pf"
-  STUB_TOKEN=$TOKEN python3 -I "$here/forge_stub.py" "$W/scn.json" "$W/pf" "$W/log" &
+  ( exec "${CENV[@]}" STUB_TOKEN="$FTOK" python3 -I "$here/forge_stub.py" "$W/scn.json" "$W/pf" "$W/log" ) &
   STUB_PID=$!
-  read -r PORT <"$W/pf"
+  read_port "$W/pf" PORT
   : >"$W/log"
 }
 stop() { kill "$STUB_PID" 2>/dev/null || true; wait "$STUB_PID" 2>/dev/null || true; STUB_PID=""; }
 # start2 / stop2: a second stub (the "proxy" that must receive nothing); its log is $W/log2, its port PORT2
 start2() {
   rm -f "$W/pf2" "$W/log2"; mkfifo "$W/pf2"
-  STUB_TOKEN=$TOKEN python3 -I "$here/forge_stub.py" "$W/scn.json" "$W/pf2" "$W/log2" &
+  ( exec "${CENV[@]}" STUB_TOKEN="$FTOK" python3 -I "$here/forge_stub.py" "$W/scn.json" "$W/pf2" "$W/log2" ) &
   STUB2_PID=$!
-  read -r PORT2 <"$W/pf2"
+  read_port "$W/pf2" PORT2
   : >"$W/log2"
 }
 stop2() { kill "$STUB2_PID" 2>/dev/null || true; wait "$STUB2_PID" 2>/dev/null || true; STUB2_PID=""; }
@@ -95,14 +114,14 @@ stop2() { kill "$STUB2_PID" 2>/dev/null || true; wait "$STUB2_PID" 2>/dev/null |
 run() {
   local name=$1; shift
   RC=0
-  env -u SHELLOPTS HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="${ENVF:-$W/env}" \
+  cenv FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="${ENV_OVERRIDE:-$W/env}" \
     FORGE_TEST_MERGE_DELAY=0 "${EXTRA_ENV[@]}" timeout 15 "$SCRIPTS/$name" "$@" >"$W/out" 2>"$W/err" || RC=$?
 }
 EXTRA_ENV=(X_UNUSED=1)
 # scrub: the token must be in no output, no log, no argument list; the curl calls must use a header file
 expect_token_nowhere() {
   local f
-  for f in out err log curl.args; do expect_not_in "$f" "$TOKEN"; done
+  for f in out err log curl.args; do expect_not_in "$f" "$FTOK"; done
 }
 case_() { CUR=$1; }
 fin() { expect_token_nowhere; stop; }
@@ -118,19 +137,19 @@ g_lib() {
   done
 
   case_ "no URL anywhere exits 2"
-  RC=0; env -u FORGE_URL -u SHELLOPTS HOME="$W/home" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
+  RC=0; cenv FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
   expect_rc 2; expect_in err "no forge URL"
 
   case_ "URL from ~/.config/forge/url (first line only)"
   sc; start
   mkdir -p "$W/home/.config/forge"
   printf 'http://127.0.0.1:%s/\nhttp://elsewhere.invalid\n' "$PORT" >"$W/home/.config/forge/url"
-  RC=0; env -u FORGE_URL -u SHELLOPTS HOME="$W/home" PATH="$W/bin:$PATH" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
+  RC=0; cenv FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
   expect_rc 0; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 1
   rm -rf "$W/home/.config"; fin
 
   case_ "FORGE_URL beats the file; bad scheme exits 2"
-  RC=0; env -u SHELLOPTS HOME="$W/home" FORGE_URL="ftp://x" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
+  RC=0; cenv FORGE_URL="ftp://x" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
   expect_rc 2; expect_in err "http://"
 
   case_ "the base URL: userinfo, query, fragment and http:// to a host that is not this machine exit 2 with no request"
@@ -138,7 +157,7 @@ g_lib() {
   local u
   for u in "http://user:pw@127.0.0.1:$PORT" "http://user@127.0.0.1:$PORT" "https://user@127.0.0.1:$PORT" "http://127.0.0.1:$PORT?x=1" "http://127.0.0.1:$PORT/?x=1" "http://127.0.0.1:$PORT#f" \
       "http://forge.example.invalid" "http://forge.example.invalid:$PORT" "http://127.0.0.1.example.invalid" "http://localhostx" "http://[::2]:1" "http://128.0.0.1" "http://127.0.0.300" "http://[::1]evil" "http://10.0.0.1:3000"; do
-    RC=0; env -u SHELLOPTS HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="$u" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
+    RC=0; cenv FORGE_URL="$u" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
     expect_rc 2; expect_in err "forge URL"
   done
   expect_no_request; [ ! -s "$W/curl.args" ] && ok || bad "curl ran: $(head -c 200 "$W/curl.args")"
@@ -147,7 +166,7 @@ g_lib() {
   case_ "the base URL: loopback names over http://, any host over https://, and a path prefix are accepted"
   mkdir -p "$W/bin2"; printf '#!/bin/sh\nexit 7\n' >"$W/bin2/curl"; chmod +x "$W/bin2/curl"
   for u in "http://localhost:1" "http://LocalHost:1" "http://127.0.0.2:1" "http://127.255.255.254" "http://[::1]:1" "http://127.0.0.1:1/sub" "http://127.0.0.1:1/sub/" "https://forge.example.invalid" "https://forge.example.invalid:8443/sub"; do
-    RC=0; env -u SHELLOPTS HOME="$W/home" PATH="$W/bin2:$PATH" FORGE_URL="$u" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
+    RC=0; cenv PATH="$W/bin2:$PATH0" FORGE_URL="$u" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
     expect_rc 1; expect_in err "cannot talk to the forge"
   done
   : >"$W/log"; fin
@@ -159,9 +178,9 @@ g_lib() {
     [job-log]="o/r 5 --out $W/xt-out")
   for s in pr-open pr-wait pr-merge job-log; do
     read -ra xa <<<"${xargs[$s]}"
-    RC=0; env -u SHELLOPTS HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 bash -x "$SCRIPTS/$s" "${xa[@]}" >"$W/out" 2>"$W/err" || RC=$?
+    RC=0; cenv FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 bash -x "$SCRIPTS/$s" "${xa[@]}" >"$W/out" 2>"$W/err" || RC=$?
     expect_rc 2; expect_in err "xtrace"; expect_token_nowhere
-    RC=0; env SHELLOPTS=xtrace HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/$s" "${xa[@]}" >"$W/out" 2>"$W/err" || RC=$?
+    RC=0; cenv SHELLOPTS=xtrace FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/$s" "${xa[@]}" >"$W/out" 2>"$W/err" || RC=$?
     expect_rc 2; expect_in err "xtrace"; expect_token_nowhere
   done
   [ ! -e "$W/xt-out" ] && ok || bad "job-log made its directory"
@@ -171,19 +190,19 @@ g_lib() {
   sc; start
   for m in 644 660 640 604 700; do
     cp "$W/env" "$W/env.$m"; chmod "$m" "$W/env.$m"
-    ENVF="$W/env.$m" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0
-    expect_rc 2; expect_in err "mode 0600 or 0400"; expect_not_in err "$TOKEN"
+    ENV_OVERRIDE="$W/env.$m" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0
+    expect_rc 2; expect_in err "mode 0600 or 0400"; expect_not_in err "$FTOK"
   done
   cp "$W/env" "$W/env.400"; chmod 400 "$W/env.400"
-  ENVF="$W/env.400" run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 0; expect_rc 0
-  ENVF="$W/nonexistent" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 2; expect_in err "not found"
+  ENV_OVERRIDE="$W/env.400" run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 0; expect_rc 0
+  ENV_OVERRIDE="$W/nonexistent" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 2; expect_in err "not found"
   ln -sf "$W/env" "$W/env.link"
-  ENVF="$W/env.link" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 2; expect_in err "regular file"
+  ENV_OVERRIDE="$W/env.link" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 2; expect_in err "regular file"
   mkdir -p "$W/envdir"; chmod 700 "$W/envdir"
-  ENVF="$W/envdir" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 2
+  ENV_OVERRIDE="$W/envdir" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 2
   printf 'OTHER=1\n' >"$W/env.nokey"; chmod 600 "$W/env.nokey"
-  ENVF="$W/env.nokey" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 2; expect_in err "no token"
-  ENVF="" ; unset ENVF
+  ENV_OVERRIDE="$W/env.nokey" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 2; expect_in err "no token"
+  ENV_OVERRIDE="" ; unset ENV_OVERRIDE
   fin
 
   case_ "the token travels in a header file descriptor, never in argv, logs or output"
@@ -202,20 +221,20 @@ g_lib() {
   run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX"; expect_rc 0
   EXTRA_ENV=(X_UNUSED=1)
   expect_in child.env "TOKEN=preexisting"; expect_in child.env "PATH="
-  expect_not_in child.env "$TOKEN"
+  expect_not_in child.env "$FTOK"
   : >"$W/child.env"; EXTRA_ENV=(TOKEN=preexisting _FORGE_TOKEN=preexisting API=preexisting)
   run pr-open o/r --head feat --base main --title "Add thing (#12)" --body-file "$W/body" --label bug; expect_rc 0
   EXTRA_ENV=(X_UNUSED=1)
-  expect_in child.env "TOKEN=preexisting"; expect_not_in child.env "$TOKEN"
+  expect_in child.env "TOKEN=preexisting"; expect_not_in child.env "$FTOK"
   rm -f "$W/envlog"; fin
 
   case_ "SHELLOPTS=allexport in the caller's environment does not export the token either"
   sc; start
   : >"$W/envlog"
   EXTRA_ENV=(SHELLOPTS=allexport)
-  RC=0; env HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" SHELLOPTS=allexport timeout 15 "$SCRIPTS/pr-merge" o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX" >"$W/out" 2>"$W/err" || RC=$?
+  RC=0; cenv SHELLOPTS=allexport FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-merge" o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX" >"$W/out" 2>"$W/err" || RC=$?
   EXTRA_ENV=(X_UNUSED=1)
-  expect_rc 0; expect_in child.env "PATH="; expect_not_in child.env "$TOKEN"
+  expect_rc 0; expect_in child.env "PATH="; expect_not_in child.env "$FTOK"
   rm -f "$W/envlog"; fin
 
   case_ "curl never reads a curlrc (-v in ~/.curlrc, \$CURL_HOME or \$XDG_CONFIG_HOME would print the Authorization header)"
@@ -245,10 +264,10 @@ g_lib() {
 
   case_ "a wrong token: HTTP status and message, exit 1, no token printed"
   sc; start
-  printf 'GITEA_AGENTS_TOKEN=%s\n' "wrong-$TOKEN" >"$W/env.wrong"; chmod 600 "$W/env.wrong"
-  ENVF="$W/env.wrong" run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 0
+  printf 'GITEA_AGENTS_TOKEN=%s\n' "wrong-$FTOK" >"$W/env.wrong"; chmod 600 "$W/env.wrong"
+  ENV_OVERRIDE="$W/env.wrong" run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 0
   expect_rc 1; expect_in err "HTTP 401: bad token"; expect_not_in err "wrong-"; expect_in log "auth=bad"
-  expect_not_in err "Authorization"; unset ENVF
+  expect_not_in err "Authorization"; unset ENV_OVERRIDE
   stop
 
   case_ "an HTTP error prints status and message only"
@@ -487,7 +506,7 @@ g_wait() {
   case_ "the stub refuses statuses of a ref it does not know (the pins above rest on it)"
   sc; start
   run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 0
-  RC=0; "$REAL_CURL" -q --noproxy '*' -s -o /dev/null -w '%{http_code}' -H @<(printf 'Authorization: token %s\n' "$TOKEN") "http://127.0.0.1:$PORT/api/v1/repos/o/r/commits/feat/statuses" >"$W/out" || RC=$?
+  RC=0; cenv "$REAL_CURL" -q --noproxy '*' -s -o /dev/null -w '%{http_code}' -H @<(printf 'Authorization: token %s\n' "$FTOK") "http://127.0.0.1:$PORT/api/v1/repos/o/r/commits/feat/statuses" >"$W/out" || RC=$?
   expect_in out 404
   fin
 
@@ -973,11 +992,63 @@ g_joblog() {
   expect_no_request; fin
 }
 
+# ---------------------------------------------------------------- sens, envself
+# sens: the cases that read the caller's environment if anything does (a token variable, the token file, the
+# jq shim's failure switch, the retry bound, BASH_ENV). envself runs them in a nested suite whose caller has
+# exported junk for every one of those names, and in this suite the child environment is compared with the
+# allowlist.
+g_sens() {
+  local line name bad_names
+  case_ "a script under test gets exactly the allowlisted environment"
+  sc; start; : >"$W/envlog"
+  EXTRA_ENV=(TOKEN=preexisting)
+  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX"; expect_rc 0
+  EXTRA_ENV=(X_UNUSED=1)
+  bad_names=""
+  while IFS= read -r line; do
+    name=${line%%=*}
+    case $name in PATH|HOME|LANG|TMPDIR|FORGE_URL|FORGE_ENV_FILE|FORGE_TEST_MERGE_DELAY|TOKEN|X_UNUSED|PWD|OLDPWD|SHLVL|_) ;; *) bad_names="$bad_names $name" ;; esac
+  done < <(grep -E '^[A-Za-z_][A-Za-z_0-9]*=' "$W/child.env" | sort -u)
+  [ -z "$bad_names" ] && ok || bad "variables outside the allowlist:$bad_names"
+  expect_in child.env "LANG=C.UTF-8"; expect_in child.env "HOME=$W/home"; expect_in child.env "TMPDIR=$W/tmp"
+  rm -f "$W/envlog"; fin
+
+  case_ "a merge with the default bounds: the token file, the jq shim and the retry bound are the case's own"
+  sc '.merge_replies=[[405,"Please try again later"],[405,"Please try again later"],[200,""]]'; start
+  M --context "$CTX"; expect_rc 0; expect_in out "merged $MC"; expect_count '^POST .*/merge ' 3
+  stop
+  sc; start
+  run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --interval 1 --timeout 0; expect_rc 0
+  fin
+
+  case_ "the label check runs the real jq"
+  sc '.prs["7"].labels=[{name:"final"}]'; start
+  M --context "$CTX"; expect_rc 3; expect_in err "final"; expect_no_merge; fin
+}
+g_envself() {
+  local n
+  case_ "a caller's exported TOKEN, ENVF, JQ_FAIL_ON, FORGE_TEST_MERGE_RETRIES, BASH_ENV and a function named curl do not reach the suite or its children"
+  printf 'echo ran >>"%s/mark"\n' "$W" >"$W/benv"
+  : >"$W/mark"
+  RC=0
+  (
+    # shellcheck disable=SC2329  # reached only through the environment
+    curl() { echo leaked >>"$W/mark"; }
+    export -f curl
+    export TOKEN=junk ENVF=/nonexistent ENV_OVERRIDE=/nonexistent FTOK=junk JQ_FAIL_ON=a FORGE_TEST_MERGE_RETRIES=1 FORGE_TEST_MERGE_DELAY=junk BASH_ENV="$W/benv"
+    FORGE_TEST_DIR="$W/nested" bash "$here/run.sh" sens
+  ) >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 0; expect_in out "failed 0"
+  n=$(sed -n 's/^passed \([0-9]*\),.*/\1/p' "$W/out"); [ "${n:-0}" -ge 20 ] && ok || bad "the nested suite ran too few checks: $(cat "$W/out")"
+  [ "$(cat "$W/mark")" = ran ] && ok || bad "BASH_ENV or the exported function reached more than the nested suite itself: $(cat "$W/mark")"
+  [ ! -e "$W/nested" ] || [ -z "$(ls "$W/nested")" ] && ok || bad "the nested suite left files"
+}
+
 groups=("$@")
-[ ${#groups[@]} -gt 0 ] || groups=(lib open wait merge joblog)
+[ ${#groups[@]} -gt 0 ] || groups=(lib open wait merge joblog sens envself)
 for g in "${groups[@]}"; do
   case $g in
-    lib) g_lib ;; open) g_open ;; wait) g_wait ;; merge) g_merge ;; joblog) g_joblog ;;
+    lib) g_lib ;; open) g_open ;; wait) g_wait ;; merge) g_merge ;; joblog) g_joblog ;; sens) g_sens ;; envself) g_envself ;;
     *) echo "run.sh: unknown group $g" >&2; exit 2 ;;
   esac
 done
