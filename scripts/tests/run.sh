@@ -823,9 +823,26 @@ g_wait() {
   run pr-wait o/r 7 --sha "$s7" --context x --interval -1; expect_rc 2
   expect_no_request; fin
 
-  case_ "pr-wait: an API error is retried until the timeout and then exits 5, not 1"
-  sc '.fail=[{match:"GET /repos/o/r/pulls/7",code:404,message:"pull request does not exist"}]'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 5; expect_in err "HTTP 404: pull request does not exist"; expect_in err "timeout after 0s"
+  case_ "pr-wait: 400, 401, 403, 404, 410 or 422 on the PR read ends the wait at once with exit 5 and the answer"
+  local c
+  for c in 400 401 403 404 410 422; do
+    sc ".fail=[{match:\"GET /repos/o/r/pulls/7$\",code:$c,message:\"no such thing\"}]"; start
+    run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 100000; expect_rc 5
+    expect_in err "HTTP $c: no such thing (reading the PR; waiting does not change this)"; expect_not_in err "timeout"
+    expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 1; expect_sleeps ""; stop
+  done
+  sc; start
+  run pr-wait o/r 8 --sha "$s7" --context "$A" --interval 1 --timeout 100000; expect_rc 5; expect_in err "HTTP 404: pull request does not exist"
+  fin
+
+  case_ "pr-wait: curl errors, 408, 429 and 5xx on the PR read, and a 404 on the statuses read, are retried"
+  for c in 408 429 500 503; do
+    sc ".fail=[{match:\"GET /repos/o/r/pulls/7$\",code:$c,message:\"later\",count:1}]"; start
+    run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 9 --timeout 100000; expect_rc 0
+    expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2; expect_sleeps "9"; stop
+  done
+  sc '.fail=[{match:"GET /repos/o/r/commits/",code:404,message:"commit does not exist",count:2}]'; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 9 --timeout 100000; expect_rc 0; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 3; expect_sleeps "9 9"
   fin
 }
 
