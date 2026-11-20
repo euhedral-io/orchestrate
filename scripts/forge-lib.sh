@@ -31,14 +31,30 @@ jq() { HOME=/nonexistent command jq "$@"; }
 # it, and would then reach every child process. Drop the attribute from everything this file sets, before
 # the first assignment. The token has a script-private name, so a caller's TOKEN is never involved.
 set +a   # "bash -p -a pr-merge" would export every assignment below
-export -n PROG API_RC API_CODE API_BODY API_TOTAL API _FORGE_TOKEN LIMIT MAX_PAGES STATUS_READS STATUS_PAUSE STATUSES STATUS_ERR
+export -n _FORGE_DONE FORGE_FAIL_CODE PROG API_RC API_CODE API_BODY API_TOTAL API _FORGE_TOKEN LIMIT MAX_PAGES STATUS_READS STATUS_PAUSE STATUSES STATUS_ERR
 LIMIT=50        # Gitea caps a page at 50 by default; a lower server cap is safe because paging runs to an empty page
 MAX_PAGES=500
 STATUS_READS=3 STATUS_PAUSE=2   # reads of a commit's statuses before a count that does not add up is refused, seconds between them
 API_RC=0 API_CODE="" API_BODY="" API_TOTAL="" API="" _FORGE_TOKEN=""
 
-# die CODE MESSAGE...
-die() { local code=$1; shift; echo "$PROG: $*" >&2; exit "$code"; }
+# die CODE MESSAGE...: print the message and exit with CODE. forge_exit CODE: exit with CODE. Every exit the
+# scripts mean to take goes through one of the two.
+die() { local code=$1; shift; echo "$PROG: $*" >&2; forge_exit "$code"; }
+forge_exit() { _FORGE_DONE=1; exit "$1"; }
+# Any other exit with a code that is not 0 (a command that failed under set -e, a jq that could not run) would
+# leave the command's own code, which the table may give another meaning. It becomes FORGE_FAIL_CODE (1;
+# pr-merge sets 6 once a merge request was sent, pr-open once the create request was sent, pr-wait 5) with a
+# line that says so. forge_on_exit is the EXIT trap of every script; job-log calls it from its own.
+_FORGE_DONE=0 FORGE_FAIL_CODE=1
+forge_on_exit() {
+  local rc=$?
+  if [ "$rc" != 0 ] && [ "$_FORGE_DONE" = 0 ]; then
+    _FORGE_DONE=1
+    echo "$PROG: stopped by a command that failed (exit $rc)" >&2
+    exit "$FORGE_FAIL_CODE"
+  fi
+}
+trap forge_on_exit EXIT
 # usage_print FILE: print the header comment of FILE (from its second line up to the first line that is no
 # comment), then the table of exit codes, which is the same for the four scripts; exit 0 is the caller's business.
 usage_print() {
@@ -51,7 +67,9 @@ Exit codes of pr-open, pr-wait, pr-merge and job-log:
         pr-wait   every named context is success on a head that starts with PREFIX
         pr-merge  this call merged the PR into BRANCH ("merged <merge commit sha>" is printed)
         job-log   the log of every job it was to fetch was written
-  1     all       the script is not running under /bin/bash -p and could not run itself again under it
+  1     all       the script is not running under /bin/bash -p and could not run itself again under it; a
+                  command failed where none should ("stopped by a command that failed"; that is exit 5 in
+                  pr-wait, and exit 6 once pr-merge sent a merge request or pr-open the create request)
         pr-open   nothing was created: an HTTP or network error before the create request (the labels), a
                   --label that is missing or ambiguous, the create request could not be sent (curl exit 6 or 7)
                   or was answered 4xx
@@ -138,8 +156,7 @@ hdr() { printf 'Authorization: token %s\n' "$_FORGE_TOKEN"; }
 
 # api_raw METHOD PATH [JSON]: one call. Sets API_RC (curl's exit code), API_CODE, API_TOTAL and API_BODY; a
 # network failure does not exit (API_RC is not 0 and the others are empty). API_TOTAL is read from the reply's
-# X-Total-Count header by curl itself (curl 7.84 or newer; an older curl leaves text that is no number, which
-# the callers that need the count refuse).
+# X-Total-Count header by curl itself (%header{} needs curl 7.84, which forge_init checks for).
 api_raw() {
   local out="" rest
   API_RC=0 API_CODE="" API_BODY="" API_TOTAL=""

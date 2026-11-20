@@ -114,6 +114,7 @@ payload=$(jq -n -c --arg h "$head" --arg b "$base" --arg t "$send_title" --rawfi
 # From here on a failure is exit 1 only when the forge cannot have created the PR (the request was not sent,
 # or a 4xx refused it); after a timeout, a reset, a 5xx or a reply without a number the PR may exist: exit 6.
 may_exist="the PR may exist: look for it (head $head, base $base) before you try again"
+FORGE_FAIL_CODE=6
 api_raw POST "/repos/$repo/pulls" "$payload"
 if [ "$API_RC" != 0 ]; then
   case $API_RC in

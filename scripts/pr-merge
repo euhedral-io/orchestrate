@@ -113,7 +113,7 @@ sent=0   # 1 once a merge request has been sent
 refuse() {
   if [ "$sent" = 0 ]; then echo "$PROG: refused: $*; no merge request was sent" >&2
   else echo "$PROG: refused: $*; nothing was merged by this call" >&2; fi
-  exit 3
+  forge_exit 3
 }
 forge_init
 
@@ -293,7 +293,7 @@ open_outcome() {
 
 attempt=0
 while :; do
-  sent=1
+  sent=1 FORGE_FAIL_CODE=6
   api_raw POST "/repos/$repo/pulls/$pr/merge" "$PAYLOAD"
   if [ "$API_RC" != 0 ]; then
     case $API_RC in
@@ -322,14 +322,14 @@ while :; do
       die 6 "HTTP 405 after $attempt retries, and the PR is $now now, but no merge answer of this call said so: read the PR before doing anything else"
     fi
     echo "$PROG: refused: HTTP 405: ${msg_405:-no message in the reply}; after $attempt retries the PR is $now" >&2
-    exit 3
+    forge_exit 3
   fi
   echo "$PROG: refused: HTTP 405: ${msg_405:-no message in the reply}" >&2
-  exit 3
+  forge_exit 3
 done
 if [[ $API_CODE == 409 ]]; then
   echo "$PROG: refused: HTTP 409: $(api_message || true) (the head moved, or the forge refuses the merge); nothing was merged" >&2
-  exit 3
+  forge_exit 3
 fi
 if [[ $API_CODE != 2* ]]; then
   what="HTTP $API_CODE: $(api_message || true)"

@@ -24,16 +24,17 @@ case $- in
      echo "run.sh: cannot run under /bin/bash -p" >&2; exit 2 ;;
 esac
 unset _FORGE_SUITE_P
-if [ -z "${FORGE_SUITE_W-}" ]; then
+if [ -z "${FORGE_SUITE_W+set}" ]; then   # set but empty is refused below
   _root=${FORGE_TEST_DIR:-${TMPDIR:-}}
   [ -n "$_root" ] || { echo "run.sh: set TMPDIR or FORGE_TEST_DIR to a directory for the suite's temp files" >&2; exit 2; }
   case $_root in /*) ;; *) _root=$PWD/$_root ;; esac
   _self=$(readlink -f -- "${BASH_SOURCE[0]}")
   _sdir=$(readlink -f -- "${FORGE_SCRIPTS_DIR:-${_self%/*}/..}")
-  mkdir -p -- "$_root"
-  _w=$(mktemp -d "$_root/forge-scripts-test.XXXXXX")
-  trap 'rm -rf -- "$_w"' EXIT   # runs only when the exec below fails
-  mkdir -- "$_w/hhome" "$_w/tmp"
+  mkdir -p -- "$_root" || { echo "run.sh: cannot create the temp root $_root" >&2; exit 2; }
+  _w=$(mktemp -d "$_root/forge-scripts-test.XXXXXX") && [ -n "$_w" ] && [ -d "$_w" ] \
+    || { echo "run.sh: cannot create a temp dir in $_root" >&2; exit 2; }
+  trap 'rm -rf -- "$_w"' EXIT   # runs only when the exec below fails or is not reached
+  mkdir -- "$_w/hhome" "$_w/tmp" || { echo "run.sh: cannot create the directories of $_w" >&2; exit 2; }
   exec /usr/bin/env -i PATH="$PATH" LANG=C.UTF-8 HOME="$_w/hhome" TMPDIR="$_w/tmp" FORGE_SUITE_W="$_w" \
     FORGE_SCRIPTS_DIR="$_sdir" /bin/bash -p -- "$_self" "$@"
 fi
@@ -1182,6 +1183,15 @@ g_merge() {
   expect_rc 6; expect_in err "the forge sent no HTTP status for the merge request"; expect_in err "may still complete"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 7
   fin
 
+  case_ "a command that fails under set -e is exit 1 before the merge request and exit 6 after it, never its own code"
+  sc; start
+  EXTRA_ENV=('JQ_FAIL_ON=.state // ""'); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 1; expect_in err "stopped by a command that failed (exit 5)"; expect_count '^POST .*/merge ' 0; stop
+  sc; start
+  EXTRA_ENV=('JQ_FAIL_ON=(.base.ref | type)'); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 6; expect_in err "stopped by a command that failed (exit 5)"; expect_count '^POST .*/merge ' 1; expect_not_in out "merged"
+  fin
+
   case_ "the message file is read with an error check: a failed read is a refusal, never a shorter message"
   mkdir -p "$W/bin7"
   printf '#!/usr/bin/env bash\ncase "$*" in *m-cat*) printf "partial"; exit 1 ;; esac\nexec "%s" "$@"\n' "$(type -P cat)" >"$W/bin7/cat"; chmod +x "$W/bin7/cat"
@@ -1670,6 +1680,16 @@ g_envself() {
   expect_rc 2; expect_in err "set TMPDIR or FORGE_TEST_DIR"
   [ "$(wc -l <"$W/err")" = 1 ] && [ ! -s "$W/out" ] && ok || bad "more than one line: $(cat "$W/out" "$W/err")"
   [ -z "$(ls -A "$W/emptyhome")" ] && [ -z "$(ls -A "$W/cwd")" ] && ok || bad "files were created: $(ls -A "$W/emptyhome" "$W/cwd")"
+
+  case_ "a temp root that cannot be created is exit 2 with nothing created (no fallback to another directory)"
+  printf 'x\n' >"$W/rootfile"
+  RC=0; FORGE_TEST_DIR="$W/rootfile/sub" bash "$here/run.sh" sens >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 2; expect_in err "cannot create the temp root"; expect_not_in out "passed"
+  RC=0; FORGE_TEST_DIR="" TMPDIR="$W/rootfile" bash "$here/run.sh" sens >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 2; expect_not_in out "passed"
+  [ "$(ls -A "$W/tmp")" = "" ] && ok || bad "something was created in the suite's TMPDIR: $(ls -A "$W/tmp")"
+  RC=0; FORGE_SUITE_W="" bash "$here/run.sh" sens >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 2; expect_not_in out "passed"
 
   case_ "a marker set by the caller does not skip the run under env -i"
   mkdir -p "$W/fakew/forge-scripts-test.abcdef"
