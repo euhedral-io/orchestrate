@@ -31,10 +31,10 @@ jq() { HOME=/nonexistent command jq "$@"; }
 # it, and would then reach every child process. Drop the attribute from everything this file sets, before
 # the first assignment. The token has a script-private name, so a caller's TOKEN is never involved.
 set +a   # "bash -p -a pr-merge" would export every assignment below
-export -n PROG API_RC API_CODE API_BODY API_TOTAL API _FORGE_TOKEN LIMIT MAX_PAGES STATUS_READS
+export -n PROG API_RC API_CODE API_BODY API_TOTAL API _FORGE_TOKEN LIMIT MAX_PAGES STATUS_READS STATUS_PAUSE STATUSES STATUS_ERR
 LIMIT=50        # Gitea caps a page at 50 by default; a lower server cap is safe because paging runs to an empty page
 MAX_PAGES=500
-STATUS_READS=3   # reads of a commit's statuses before a count that does not add up is refused
+STATUS_READS=3 STATUS_PAUSE=2   # reads of a commit's statuses before a count that does not add up is refused, seconds between them
 API_RC=0 API_CODE="" API_BODY="" API_TOTAL="" API="" _FORGE_TOKEN=""
 
 # die CODE MESSAGE...
@@ -196,25 +196,29 @@ api_error_text() {
 
 # get_statuses OWNER/REPO SHA: every status of the commit as one JSON array in the variable STATUSES. The list
 # is requested with an explicit order (sort=leastindex) and its pages are read until an empty one; rows with the
-# same numeric id are kept once; the number of distinct rows is compared with the X-Total-Count header of the
-# first page. When they differ, or the header is missing or is no number, the whole list is read again, up to
-# STATUS_READS reads in all. Returns 0; or 1 with STATUS_ERR set when the count never adds up; or 2 with
-# STATUS_ERR set on an HTTP or network error or a reply that is no list. It never exits.
+# same numeric id are kept once. The read counts only when every page has a numeric X-Total-Count header and
+# the number of distinct rows equals the header of the last page (the empty one, sent after every row was
+# read: a status is never deleted, so the rows read are a subset of that count, and an equal count means none
+# was missed). Otherwise the whole list is read again after STATUS_PAUSE seconds, up to STATUS_READS reads in
+# all. Returns 0; or 1 with STATUS_ERR set when no read counts; or 2 with STATUS_ERR set on an HTTP or network
+# error or a reply that is no list. It never exits.
 # shellcheck disable=SC2034  # STATUSES and STATUS_ERR are read by the scripts that source this file
 STATUSES="" STATUS_ERR=""
 # shellcheck disable=SC2034
 get_statuses() {
-  local path="/repos/$1/commits/$2/statuses" nread=0 p all items n total distinct e prev
+  local path="/repos/$1/commits/$2/statuses" nread=0 p all items n total distinct e prev nohdr
   STATUSES="" STATUS_ERR=""
   while [ "$nread" -lt "$STATUS_READS" ]; do
+    [ "$nread" = 0 ] || sleep "$STATUS_PAUSE"
     nread=$((nread + 1))
-    p=1 all='[]' total="" prev=""
+    p=1 all='[]' total="" prev="" nohdr=0
     while :; do
       [ "$p" -le "$MAX_PAGES" ] || { STATUS_ERR="more than $MAX_PAGES pages of statuses"; return 2; }
       api_raw GET "$path?sort=leastindex&page=$p&limit=$LIMIT"
       e=$(api_error_text)
       [ -z "$e" ] || { STATUS_ERR=$e; return 2; }
-      [ "$p" != 1 ] || total=$API_TOTAL
+      total=$API_TOTAL   # after the loop: the header of the last page read
+      [[ $total =~ ^[0-9]+$ ]] || nohdr=1
       items=$(jq -c '.' <<<"$API_BODY" 2>/dev/null) || { STATUS_ERR="the statuses reply is not JSON"; return 2; }
       jq -e 'type == "array"' <<<"$items" >/dev/null || { STATUS_ERR="the statuses reply is not a list"; return 2; }
       n=$(jq 'length' <<<"$items")
@@ -226,8 +230,12 @@ get_statuses() {
     done
     all=$(jq -c '([.[] | select((.id | type) == "number")] | unique_by(.id)) + [.[] | select((.id | type) != "number")]' <<<"$all")
     distinct=$(jq 'length' <<<"$all")
-    if [[ $total =~ ^[0-9]+$ ]] && [ "$total" = "$distinct" ]; then STATUSES=$all; return 0; fi
-    STATUS_ERR="the statuses of ${2:0:12} do not add up: $distinct distinct rows read, X-Total-Count says ${total:-nothing}"
+    if [ "$nohdr" = 0 ] && [ "$total" = "$distinct" ]; then STATUSES=$all; return 0; fi
+    if [ "$nohdr" = 1 ]; then
+      STATUS_ERR="the statuses of ${2:0:12} cannot be counted: a page of the list has no numeric X-Total-Count header"
+    else
+      STATUS_ERR="the statuses of ${2:0:12} do not add up: $distinct distinct rows read, the X-Total-Count of the last page says $total"
+    fi
   done
   return 1
 }

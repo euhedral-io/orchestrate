@@ -16,14 +16,13 @@
 # An HTTP or network error, a reply that is not what it should be, or a list of statuses that does not add up
 # (see below) is not a verdict about the CI: the poll is repeated until the timeout, and only then does the
 # script end, with exit code 5 and the last error. The statuses of the head commit are requested with
-# sort=leastindex, rows with one id count once, and the number of distinct rows must equal the reply's
-# X-Total-Count header; when it does not, or the header is missing, the whole list is read again (3 reads in
-# all) before the poll counts as an error.
+# sort=leastindex, rows with one id count once, every page must have a numeric X-Total-Count header, and the
+# number of distinct rows must equal the header of the last (empty) page; when it does not, the whole list is
+# read again, 2 s later (3 reads in all), before the poll counts as an error.
 #
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
 # must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
-# Test only: FORGE_TEST_WAIT_PAUSE (seconds; replaces the pause between polls).
 #
 # A PR that is closed or merged ends the wait at once (exit 1, with the state).
 
@@ -75,8 +74,6 @@ is_uint "$interval" && [ "$interval" -ge 1 ] || die 2 "--interval must be a whol
 forge_init
 
 start=$SECONDS
-pause=${FORGE_TEST_WAIT_PAUSE:-$interval}
-is_uint "$pause" || die 2 "FORGE_TEST_WAIT_PAUSE must be a whole number"
 POLL_ERR=""
 # poll: one poll. Returns 0 with the verdict in VERDICT/MSG/WAITING, or 5 with POLL_ERR set (retryable).
 VERDICT="" HEAD=""
@@ -123,5 +120,5 @@ while :; do
     printf '  %s\n' "${WAITING[@]}" >&2
     exit 4
   fi
-  sleep "$pause"
+  sleep "$interval"
 done

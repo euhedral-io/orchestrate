@@ -7,8 +7,9 @@
 # FULL_SHA is the 40-hex head sha you reviewed; BRANCH is the branch the PR must merge into (required: a PR
 # that was re-pointed after the review is refused). Each --context is the exact name of a commit status
 # that must be "success" now (one read, no waiting; same reading as pr-wait: the newest status by
-# numeric id, requested with sort=leastindex, one row per id, the count checked against X-Total-Count, 3 reads
-# at most; a status of a named context without a numeric id, or a count that does not add up, is a refusal).
+# numeric id, requested with sort=leastindex, one row per id, the count checked against the X-Total-Count of
+# the last page, 3 reads 2 s apart at most; a status of a named context without a numeric id, or a count that
+# does not add up, is a refusal).
 # --no-checks says that no status is required; one of the two is mandatory. The merge commit gets the title
 # "Merge branch '<head>' into '<base>'" and the text of FILE as its message; the file is read once, and what
 # was checked is what is sent.
@@ -49,8 +50,6 @@
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
 # must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
-# Test only: FORGE_TEST_MERGE_RETRIES (default 5), FORGE_TEST_MERGE_DELAY (seconds between the retries,
-# default 3) and FORGE_TEST_REREAD_DELAY (seconds between the re-reads after an open outcome, default 5).
 
 # Privileged mode (bash -p): no function is imported from the environment, and BASH_ENV, ENV and SHELLOPTS
 # are ignored. "bash pr-merge" or "sh pr-merge" starts without it, so the script first runs itself again under
@@ -98,11 +97,8 @@ is_uint "$pr" || die 2 "the PR must be a number"
 [ -n "$msg_file" ] || die 2 "--message-file is required"
 if [ "${#ctxs[@]}" = 0 ] && [ "$nochecks" = 0 ]; then die 2 "give at least one --context, or --no-checks to say that no status is required"; fi
 if [ "${#ctxs[@]}" -gt 0 ] && [ "$nochecks" = 1 ]; then die 2 "--context and --no-checks exclude each other"; fi
-retries=${FORGE_TEST_MERGE_RETRIES:-5} delay=${FORGE_TEST_MERGE_DELAY:-3} reread_delay=${FORGE_TEST_REREAD_DELAY:-5}
-is_uint "$retries" || die 2 "the test retry variables must be whole numbers"
-is_uint "$delay" || die 2 "the test retry variables must be whole numbers"
-is_uint "$reread_delay" || die 2 "the test retry variables must be whole numbers"
-REREADS=6   # reads of the PR after an open outcome that may still complete (the first at once)
+retries=5 delay=3   # retries of a 405 "try again later", and the seconds before each
+REREADS=6 reread_delay=5   # reads of the PR after an outcome that may still complete (the first at once), and the seconds between them
 
 sent=0   # 1 once a merge request has been sent
 refuse() {

@@ -22,8 +22,9 @@ The scenario (JSON) holds:
                     header holding its length; status_total overrides it (a number, or null: no header).
   status_reads      [{pages:[[..],[..]], total: N | null}, ..]: one entry per full read of the statuses (a read
                     starts with the request for page 1), the last repeats; page k answers pages[k-1], later pages
-                    []; total omitted: the number of distinct ids; null: no header. For a duplicated row, a
-                    skipped row or rows in another order on every read.
+                    []; total omitted: the number of distinct ids; null: no header; totals: [t1, t2, ..] the
+                    header of page k is totals[k-1] (the last repeats; null: no header), replacing total. For a
+                    duplicated row, a skipped row, a row written during the read or rows in another order.
   runs              [{id,head_sha,..}]  jobs {"<run>": [{id,name,conclusion}]}  logs {"<job>": "text"}
   after_merge       {"<k>": {prs: {"<n>": {field: value, ..}}, issue_labels: {..}, statuses: [..], branches: {..}}} applied right
                     after the k-th merge request has been answered (1-based): the world changes between retries
@@ -230,7 +231,9 @@ class H(BaseHTTPRequestHandler):
                 ent = rd[min(state["sr_i"], len(rd)) - 1]
                 pages = ent["pages"]
                 items = pages[int(pg) - 1] if int(pg) <= len(pages) else []
-                if "total" in ent:
+                if "totals" in ent:
+                    total = ent["totals"][min(int(pg), len(ent["totals"])) - 1]
+                elif "total" in ent:
                     total = ent["total"]
                 else:
                     total = len({x.get("id") for p_ in pages for x in p_})
