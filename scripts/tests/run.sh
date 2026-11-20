@@ -801,10 +801,11 @@ g_wait() {
   expect_rc 5; expect_in err "pr-wait: stopped by a command that failed (exit 3)"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 1
   fin
 
-  case_ "the suite's sleep shim: a wait that does not end stops after 200 pauses, and the case is told"
+  case_ "the suite's sleep shim: the 201st pause since the stub started fails, and the case is told"
   sc '.statuses=[{id:1,context:$ctx,status:"pending"}]'; start
+  printf '1\n%.0s' {1..200} >"$W/sleeps"   # 200 pauses already taken, so the wait's first pause is over the cap
   run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 100000
-  expect_rc 5; expect_in err "sleep shim: more than 200 pauses"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 201
+  expect_rc 5; expect_in err "sleep shim: more than 200 pauses"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 1
   [ -e "$W/sleep.cap" ] && ok || bad "the sleep shim left no marker"
   rm -f "$W/sleep.cap"; fin
 
