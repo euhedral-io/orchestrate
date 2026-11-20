@@ -78,7 +78,7 @@ Exit codes of pr-open, pr-wait, pr-merge and job-log:
                   pr-wait, and exit 6 once pr-merge sent a merge request or pr-open the create request)
         pr-open   nothing was created: an HTTP or network error before the create request (the labels), a
                   --label that is missing or ambiguous, the create request could not be sent (curl exit 6 or 7)
-                  or was answered 4xx
+                  or was answered 4xx (but 408 and 429, which are 6)
         pr-wait   a named context is not green; the PR is closed or merged
         pr-merge  nothing this call sent can have merged: an HTTP or network error, or a reply that cannot be
                   used, before the merge request; curl could not send it (exit 6 or 7); or an error after merge
@@ -98,8 +98,9 @@ Exit codes of pr-open, pr-wait, pr-merge and job-log:
                   2xx, 405 or 409, or no answer; merged without a 2xx of this call; after a 2xx the PR cannot
                   be read, does not say merged, has no merge commit, or was merged into another base. Read the
                   PR before doing anything else
-        pr-open   the create request was sent and failed without a clear answer (timeout, reset, 5xx, no
-                  status, a 2xx reply without a PR number): the PR may exist; look for it before trying again
+        pr-open   the create request was sent and failed without a clear answer (timeout, reset, 5xx, 408,
+                  429, no status, a 2xx reply without a PR number): the PR may exist; look for it before trying
+                  again
 TABLE
 }
 # need_val OPTION ARGC: usage error when an option has no value.

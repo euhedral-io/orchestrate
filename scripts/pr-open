@@ -16,9 +16,10 @@
 # are exit 2 and send nothing.
 # --label NAME (repeatable): each name must exist exactly once among the repo's labels, or nothing is created.
 # Prints "<number> <html_url>" on one line.
-# Once the request to create the PR has been sent, a timeout, a reset, a 5xx answer, no HTTP status or a 2xx
-# reply without a PR number is exit 6: the PR may exist, so look for it before you try again. A 4xx answer, or
-# curl exit 6 or 7 (could not resolve, could not connect: nothing was sent), is exit 1: nothing was created.
+# Once the request to create the PR has been sent, a timeout, a reset, a 5xx, 408 or 429 answer, no HTTP status
+# or a 2xx reply without a PR number is exit 6: the PR may exist, so look for it before you try again. Any
+# other 4xx answer, or curl exit 6 or 7 (could not resolve, could not connect: nothing was sent), is exit 1:
+# nothing was created.
 #
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
@@ -112,7 +113,8 @@ send_title=$title
 payload=$(jq -n -c --arg h "$head" --arg b "$base" --arg t "$send_title" --rawfile body "$body_file" --argjson l "$ids" \
   '{head: $h, base: $b, title: $t, body: $body, labels: $l}')
 # From here on a failure is exit 1 only when the forge cannot have created the PR (the request was not sent,
-# or a 4xx refused it); after a timeout, a reset, a 5xx or a reply without a number the PR may exist: exit 6.
+# or a 4xx other than 408 and 429 refused it); after a timeout, a reset, a 5xx, 408, 429 or a reply without a
+# number the PR may exist: exit 6.
 may_exist="the PR may exist: look for it (head $head, base $base) before you try again"
 FORGE_FAIL_CODE=6
 api_raw POST "/repos/$repo/pulls" "$payload"
@@ -125,7 +127,7 @@ fi
 [[ $API_CODE =~ ^[0-9]{3}$ ]] || die 6 "the forge sent no HTTP status; $may_exist"
 case $API_CODE in
   2*) ;;
-  5*) die 6 "HTTP $API_CODE: $(api_message || true); $may_exist" ;;
+  5*|408|429) die 6 "HTTP $API_CODE: $(api_message || true); $may_exist" ;;
   *) die 1 "HTTP $API_CODE: $(api_message || true); nothing was created" ;;
 esac
 out=$(jq -r 'if type == "object" and (.number | type) == "number" then "\(.number) \(.html_url // "")" else "" end' <<<"$API_BODY" 2>/dev/null) || out=""

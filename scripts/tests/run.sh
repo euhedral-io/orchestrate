@@ -590,7 +590,7 @@ g_open() {
   expect_count '^POST ' 0
   fin
 
-  case_ "pr-open: once the create request was sent, a timeout, a reset, a 5xx, no status or a 2xx without a number is exit 6 (the PR may exist)"
+  case_ "pr-open: once the create request was sent, a timeout, a reset, a 5xx, 408, 429, no status or a 2xx without a number is exit 6 (the PR may exist)"
   local code
   mkdir -p "$W/bin8"
   for code in 28 52 56; do
@@ -609,7 +609,7 @@ g_open() {
   sc; start
   EXTRA_ENV=(PATH="$W/bin8:$W/bin:$PATH0"); run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; EXTRA_ENV=(X_UNUSED=1)
   expect_rc 6; expect_in err "no HTTP status"; expect_in err "the PR may exist"; stop
-  for code in 500 502 504; do
+  for code in 500 502 504 408 429; do
     sc ".fail=[{match:\"POST /repos/o/r/pulls\",code:$code,message:\"gateway\"}]"; start
     run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; expect_rc 6; expect_in err "HTTP $code: gateway; the PR may exist"; stop
   done
@@ -639,7 +639,7 @@ g_open() {
   expect_rc 1; expect_in err "HTTP 422: head branch does not exist; nothing was created"
   stop
   local c
-  for c in 400 403 404 409; do
+  for c in 400 401 403 404 405 409 410 413 422 428; do
     sc ".fail=[{match:\"POST /repos/o/r/pulls\",code:$c,message:\"no\"}]"; start
     run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; expect_rc 1; expect_in err "nothing was created"; stop
   done
