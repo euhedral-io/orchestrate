@@ -19,6 +19,8 @@ The scenario (JSON) holds:
                     belong to every head sha of the PRs; statuses_by_sha {"<sha>": [..]} replaces that. A
                     request for any other ref is a 404, as for a commit that does not exist.
   runs              [{id,head_sha,..}]  jobs {"<run>": [{id,name,conclusion}]}  logs {"<job>": "text"}
+  after_merge       {"<k>": {prs: {"<n>": {field: value, ..}}, issue_labels: {..}, statuses: [..]}} applied right
+                    after the k-th merge request has been answered (1-based): the world changes between retries
   merge_replies     [[code, message(, "raw")], ..] consumed in order, the last repeats (default [[200, ""]]);
                     code 0 closes the connection without an answer (message "applied": the merge happened first)
                     The stub checks head_commit_id against the PR's current head (409 "head out of date") and
@@ -89,7 +91,7 @@ class H(BaseHTTPRequestHandler):
         state["pr_reads"][n] = i + 1
         sha = seq[min(i, len(seq) - 1)]
         return {"number": int(n), "title": pr.get("title", "t"), "state": pr.get("state", "open"),
-                "merged": pr.get("merged", False), "draft": pr.get("draft", False) or has_wip(pr.get("title", "t")),
+                "merged": pr.get("merged", False), "draft": pr["draft"] if "draft" in pr else has_wip(pr.get("title", "t")),
                 "mergeable": pr.get("mergeable", True),
                 "labels": pr.get("labels", []), "html_url": pr.get("html_url", "http://x/pulls/" + n),
                 "merge_commit_sha": pr.get("merge_commit_sha"),
@@ -98,6 +100,19 @@ class H(BaseHTTPRequestHandler):
                 "base": {"ref": pr.get("base_ref", "main"), "repo": {"full_name": "o/r"}}}
 
     def go(self, method):
+        self.go1(method)
+
+    def after_merge(self):
+        # before the answer goes out, so the client's next request always sees the changed world
+        for k, v in S.get("after_merge", {}).items():
+            if int(k) == state["merge_i"]:
+                for n, upd in v.get("prs", {}).items():
+                    S["prs"][n].update(upd)
+                S.setdefault("issue_labels", {}).update(v.get("issue_labels", {}))
+                if "statuses" in v:
+                    S["statuses"] = v["statuses"]
+
+    def go1(self, method):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         ok = self.headers.get("Authorization") == "token " + token
@@ -156,16 +171,19 @@ class H(BaseHTTPRequestHandler):
                 if msg == "applied":
                     pr = S["prs"][r.group(1)]
                     pr["merged"] = True; pr["state"] = "closed"; pr["merge_commit_sha"] = "c" * 40
+                self.after_merge()
                 self.close_connection = True
                 self.connection.shutdown(socket.SHUT_RDWR)
                 return
             if len(rep) > 2:  # a third entry: send the message as plain text, not JSON
                 state["merge_i"] += 1
+                self.after_merge()
                 return self.send(code, text=msg)
             state["merge_i"] += 1
             if code < 300 and not S.get("merge_no_effect"):
                 pr = S["prs"][r.group(1)]
                 pr["merged"] = True; pr["state"] = "closed"; pr["merge_commit_sha"] = "c" * 40
+            self.after_merge()
             return self.send(code, {"message": msg} if msg else None)
         r = re.match(r"^/issues/(\d+)/labels$", rest)
         if method == "GET" and r:

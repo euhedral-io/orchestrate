@@ -68,6 +68,7 @@ expect_no_request() { [ ! -s "$W/log" ] && ok || bad "requests were sent: $(head
 BASE='{user:"agents",
  prs:{"7":{title:"Add thing (#12)",state:"open",head_sha:$sha,head_ref:"feat",base_ref:"main",labels:[]}},
  issue_labels:{"7":[]},
+ repo:{default_branch:"main"}, branches:{feat:{protected:false}},
  labels:[{id:1,name:"bug"},{id:2,name:"dup"},{id:3,name:"dup"},{id:4,name:"feature"}],
  statuses:[{id:1,context:$ctx,status:"success"}]}'
 # sc FILTER: the base scenario with a jq filter applied
@@ -550,6 +551,16 @@ g_merge() {
   sc '.user="forge-admin"'; start
   M --context "$CTX"; expect_rc 3; expect_in err "forge-admin"; expect_no_merge; fin
 
+  case_ "refusal 1: the login in any case, a site admin, an answer without a string login"
+  for u in '{login:"Forge-Admin"}' '{login:"FORGE-ADMIN",is_admin:false}' '{login:"agents",is_admin:true}' '{login:"agents",is_admin:"true"}' '{login:"agents",is_admin:1}' '{is_admin:false}' '{}' '{login:5}' '{login:null}' '{login:""}' '[]' '"agents"'; do
+    sc ".user_raw=$u"; start
+    M --context "$CTX"; expect_rc 3; expect_in err "account"; expect_no_merge; stop
+  done
+  sc '.user_raw={login:"agents",is_admin:false}'; start
+  M --context "$CTX"; expect_rc 0; stop
+  sc '.user_raw={login:"agents"}'; start
+  M --context "$CTX"; expect_rc 0; fin
+
   case_ "refusal 2: closed PR, merged PR"
   sc '.prs["7"].state="closed"'; start
   M --context "$CTX"; expect_rc 3; expect_in err "not open"; expect_no_merge; stop
@@ -557,12 +568,18 @@ g_merge() {
   M --context "$CTX"; expect_rc 3; expect_in err "already merged"; expect_no_merge; fin
 
   case_ "refusal 3: draft by WIP:, [wip], any case, or the draft field"
-  for t in "WIP: x (#1)" "wip: x (#1)" "[WIP] x (#1)" "[Wip] x"; do
-    sc ".prs[\"7\"].title=\"$t\""; start
+  for t in "WIP: x (#1)" "wip: x (#1)" "[WIP] x (#1)" "[Wip] x" "Draft: x (#1)" "draft: x" "DRAFT: x" "[Draft] x" "[DRAFT] x" "  [draft] x"; do
+    sc ".prs[\"7\"].title=\"$t\" | .prs[\"7\"].draft=false"; start   # the title alone (the forge's draft field says false)
+    M --context "$CTX"; expect_rc 3; expect_in err "draft"; expect_no_merge; stop
+    sc ".prs[\"7\"].title=\"$t\""; start   # the forge derives the draft field from the title
     M --context "$CTX"; expect_rc 3; expect_in err "draft"; expect_no_merge; stop
   done
-  sc '.prs["7"].draft=true'; start
-  M --context "$CTX"; expect_rc 3; expect_in err "draft"; expect_no_merge; fin
+  for t in true '"true"' 1 '"yes"' '{}'; do
+    sc ".prs[\"7\"].draft=$t"; start
+    M --context "$CTX"; expect_rc 3; expect_in err "draft"; expect_no_merge; stop
+  done
+  sc '.prs["7"].title="Drafting and wiping (#1)" | .prs["7"].draft=null'; start
+  M --context "$CTX"; expect_rc 0; fin
 
   case_ "refusal 4: label final (on the PR or on the issue), labels unreadable"
   sc '.prs["7"].labels=[{name:"final"}]'; start
@@ -575,8 +592,33 @@ g_merge() {
   M --context "$CTX"; expect_rc 3; expect_in err "labels cannot be read"; expect_no_merge; stop
   sc 'del(.prs["7"].labels) | .prs["7"].labels=null'; start
   M --context "$CTX"; expect_rc 3; expect_in err "labels cannot be read"; expect_no_merge; stop
-  sc '.prs["7"].labels=[{name:"finalize"},{name:"Final"}]'; start
+  sc '.prs["7"].labels=[{name:"finalize"},{name:"not final"}] | .issue_labels["7"]=[{name:"Finals"}]'; start
   M --context "$CTX"; expect_rc 0; fin
+
+  case_ "refusal 4: the label final in any case and with white space"
+  for t in Final FINAL fInAl ' final' 'final ' $'\tFinal\n' '  FINAL  '; do
+    sc ".prs[\"7\"].labels=[{name:\"bug\"},{name:$(jq -n --arg t "$t" '$t')}]"; start
+    M --context "$CTX"; expect_rc 3; expect_in err "final"; expect_no_merge; stop
+    sc ".issue_labels[\"7\"]=[{name:$(jq -n --arg t "$t" '$t')}]"; start
+    M --context "$CTX"; expect_rc 3; expect_in err "final"; expect_no_merge; stop
+  done
+  fin
+
+  case_ "refusal 4: labels that are not an array of objects with a string name are a refusal, on the PR and on the issue"
+  for t in '["final"]' '["bug"]' '[1,2]' '[{id:1}]' '[{name:null}]' '[{name:5}]' '[null]' '[{name:"bug"},null]' '[{name:"bug"},"x"]' '[[{name:"final"}]]' '{name:"bug"}' '"bug"' 'null' '5' 'true'; do
+    sc ".prs[\"7\"].labels=$t"; start
+    M --context "$CTX"; expect_rc 3; expect_in err "labels cannot be read"; expect_no_merge; stop
+    sc ".issue_labels[\"7\"]=$t"; start
+    M --context "$CTX"; expect_rc 3; expect_in err "labels cannot be read"; expect_no_merge; stop
+  done
+  sc '.prs["7"].labels=[{name:"bug",id:1,color:"x"}] | .issue_labels["7"]=[{name:"feature"}]'; start
+  M --context "$CTX"; expect_rc 0; stop
+  sc; start
+  EXTRA_ENV=(JQ_FAIL_ON=label_names); M --context "$CTX"; expect_rc 3; expect_in err "labels cannot be read"; expect_no_merge; stop
+  sc; start
+  EXTRA_ENV=('JQ_FAIL_ON=index("final")'); M --context "$CTX"; expect_rc 3; expect_in err "labels cannot be read"; expect_no_merge
+  EXTRA_ENV=(X_UNUSED=1)
+  fin
 
   case_ "refusal 5: head sha differs (also a prefix of it)"
   sc ".prs[\"7\"].head_sha=\"$SHA2\""; start
@@ -664,9 +706,9 @@ g_merge() {
   done
   fin
 
-  case_ "other merge errors exit 1 with status and message"
+  case_ "a merge answered 409 is a refusal (3), other merge errors exit 1 with status and message"
   sc '.merge_replies=[[409,"head commit does not match"]]'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "HTTP 409: head commit does not match"; expect_count '^POST .*/merge ' 1; stop
+  M --context "$CTX"; expect_rc 3; expect_in err "HTTP 409: head commit does not match"; expect_count '^POST .*/merge ' 1; stop
   sc '.merge_replies=[[500,"internal"]]'; start
   M --context "$CTX"; expect_rc 1; expect_in err "HTTP 500: internal"
   fin
@@ -674,6 +716,141 @@ g_merge() {
   case_ "a merge the forge accepts but the PR does not show exits 1"
   sc '.merge_no_effect=true'; start
   M --context "$CTX"; expect_rc 1; expect_in err "does not say merged"
+  fin
+
+  case_ "refusal 7: a status of a named context without a numeric id is a refusal, never a guess from the list order"
+  for t in '{context:$ctx,status:"success"}' '{id:"10",context:$ctx,status:"success"}' '{id:null,context:$ctx,status:"success"}' '{id:[3],context:$ctx,status:"success"}'; do
+    sc ".statuses=[{id:2,context:\$ctx,status:\"failure\"},$t]"; start
+    M --context "$CTX"; expect_rc 3; expect_in err "no numeric id"; expect_no_merge; stop
+    sc ".statuses=[$t,{id:2,context:\$ctx,status:\"failure\"}]"; start
+    M --context "$CTX"; expect_rc 3; expect_no_merge; stop
+  done
+  sc '.statuses=[{context:"other",status:"failure"},{id:1,context:$ctx,status:"success"}]'; start
+  M --context "$CTX"; expect_rc 0; fin
+
+  case_ "refusal 6: references (#N, !N, issue or pull links) and attribution in the message; ordinary text passes"
+  sc; start
+  for why in "see !12" "(!3)" "fixes o/r#4" "http://forge.example.invalid/o/r/issues/5" "https://forge.example.invalid:3000/o/r/pulls/9" "https://github.com/o/r/pull/9" "HTTPS://X.TEST/o/r/ISSUES/3" \
+      "GENERATED WITH [CLAUDE CODE]" "generated with claude" "Generated with [Claude Code](https://claude.com/claude-code)" "CO-AUTHORED-BY: x" "  Co-Authored-By: x" "see CLAUDE.AI/CODE/SESSION_1" "https://claude.ai/code/session_01abc"; do
+    printf 'ok title\n\n%s\n' "$why" >"$W/m"
+    run pr-merge o/r 7 --sha "$SHA" --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "the message"
+  done
+  expect_count '^POST .*/merge ' 0
+  stop
+  for why in "generated with protoc" "Wow!1 and a list item (alpha)" "a co-authored-by: inside a line" "claude is a name, and a session is a thing" "see o/r issues page" "/issues/ alone"; do
+    sc; start
+    printf 'ok title\n\n%s\n' "$why" >"$W/m"
+    run pr-merge o/r 7 --sha "$SHA" --message-file "$W/m" --context "$CTX"; expect_rc 0; stop
+  done
+  fin
+
+  case_ "a 405 retry reads the PR again and re-runs every refusal: nothing is merged on a changed PR"
+  local R='.merge_replies=[[405,"Please try again later"]]'
+  sc "$R | .after_merge={\"1\":{prs:{\"7\":{labels:[{name:\"final\"}]}}}}"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "final"; expect_in err "nothing was merged by this call"; expect_count '^POST .*/merge ' 1; stop
+  sc "$R | .after_merge={\"1\":{issue_labels:{\"7\":[{name:\"Final\"}]}}}"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "final"; expect_count '^POST .*/merge ' 1; stop
+  sc "$R | .after_merge={\"1\":{statuses:[{id:1,context:\$ctx,status:\"success\"},{id:2,context:\$ctx,status:\"failure\"}]}}"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "failure"; expect_count '^POST .*/merge ' 1; stop
+  sc "$R | .after_merge={\"1\":{prs:{\"7\":{head_sha:\"$SHA2\"}}}}"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "head"; expect_count '^POST .*/merge ' 1; stop
+  sc "$R | .after_merge={\"1\":{prs:{\"7\":{state:\"closed\"}}}}"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "not open"; expect_count '^POST .*/merge ' 1; stop
+  sc "$R | .after_merge={\"1\":{prs:{\"7\":{title:\"Draft: x\",draft:false}}}}"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "draft"; expect_count '^POST .*/merge ' 1; stop
+  sc "$R | .after_merge={\"1\":{prs:{\"7\":{labels:[\"final\"]}}}}"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "labels cannot be read"; expect_count '^POST .*/merge ' 1; stop
+  sc "$R | .merge_replies=[[405,\"Please try again later\"],[405,\"Please try again later\"],[200,\"\"]] | .after_merge={\"2\":{prs:{\"7\":{labels:[{name:\"final\"}]}}}}"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "final"; expect_count '^POST .*/merge ' 2; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 3; expect_count '^GET /api/v1/repos/o/r/issues/7/labels' 3
+  fin
+
+  case_ "a retry on a PR that has become merged meanwhile is not success (exit 1, the state is said)"
+  sc "$R | .after_merge={\"1\":{prs:{\"7\":{merged:true,state:\"closed\",merge_commit_sha:\"$SHA2\"}}}}"; start
+  M --context "$CTX"; expect_rc 1; expect_in err "merged now"; expect_in err "$SHA2"; expect_not_in out "merged "; expect_count '^POST .*/merge ' 1
+  fin
+
+  case_ "after the last retry the PR is read again: not merged and mergeable, or merged"
+  sc "$R"; start
+  EXTRA_ENV=(FORGE_TEST_MERGE_RETRIES=2); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 3; expect_in err "HTTP 405: Please try again later"; expect_in err "after 2 retries the PR is not merged, mergeable: true"
+  expect_count '^POST .*/merge ' 3; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 4; expect_not_in out "merged "; stop
+  sc "$R | .prs[\"7\"].mergeable=false"; start
+  EXTRA_ENV=(FORGE_TEST_MERGE_RETRIES=1); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 3; expect_in err "not merged, mergeable: false"; stop
+  sc "$R | .prs[\"7\"].mergeable=null"; start
+  EXTRA_ENV=(FORGE_TEST_MERGE_RETRIES=0); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 3; expect_in err "after 0 retries the PR is not merged, mergeable: unknown"; stop
+  sc "$R | .after_merge={\"3\":{prs:{\"7\":{merged:true,state:\"closed\",merge_commit_sha:\"$SHA2\"}}}}"; start
+  EXTRA_ENV=(FORGE_TEST_MERGE_RETRIES=2); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 1; expect_in err "after 2 retries"; expect_in err "merged (merge commit $SHA2)"; expect_not_in out "merged "
+  fin
+
+  case_ "a merge request that fails at the curl level: the PR is read once more and the message says merged or not merged (exit 1 both ways)"
+  sc '.merge_replies=[[0,""]]'; start
+  M --context "$CTX"; expect_rc 1; expect_in err "curl exit"; expect_in err "the PR is not merged"; expect_not_in out "merged"
+  expect_count '^POST .*/merge ' 1; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2; stop
+  sc '.merge_replies=[[0,"applied"]]'; start
+  M --context "$CTX"; expect_rc 1; expect_in err "curl exit"; expect_in err "the PR is merged (merge commit $MC)"; expect_in err "no 2xx"; expect_not_in out "merged"
+  expect_count '^POST .*/merge ' 1; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2; stop
+  sc '.merge_replies=[[0,"applied"]] | .fail=[{match:"GET /repos/o/r/pulls/7$",code:500,message:"nope"}]'; start
+  M --context "$CTX"; expect_rc 1
+  fin
+
+  case_ "a head that moved after the checks: the forge's 409 is a refusal (exit 3)"
+  sc ".prs[\"7\"].head_seq=[\"$SHA\",\"$SHA2\"]"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "HTTP 409: head out of date"; expect_count '^POST .*/merge ' 1; expect_not_in out "merged"
+  fin
+
+  case_ "head branch: a plain one is deleted with the merge, with no line about it"
+  sc; start
+  M --context "$CTX"; expect_rc 0; expect_not_in err "kept"
+  b=$(posted_body '^POST .*/merge ')
+  [ "$(jq -r .delete_branch_after_merge <<<"$b")" = true ] && ok || bad "delete flag: $b"
+  expect_count '^GET /api/v1/repos/o/r/branches/feat ' 1; expect_count '^GET /api/v1/repos/o/r ' 1
+  stop
+  sc '.prs["7"].head_ref="feat/x" | .branches={"feat/x":{protected:false}}'; start
+  M --context "$CTX"; expect_rc 0; expect_count '^GET /api/v1/repos/o/r/branches/feat/x ' 1
+  b=$(posted_body '^POST .*/merge ')
+  [ "$(jq -r .delete_branch_after_merge <<<"$b")" = true ] && ok || bad "delete flag: $b"
+  fin
+
+  case_ "head branch: protected, the default branch, another repository, or unreadable is kept; the merge goes ahead and one line says why"
+  local k
+  while IFS='|' read -r k why; do
+    sc "$k"; start
+    M --context "$CTX"; expect_rc 0; expect_in out "merged $MC"; expect_in err "the head branch 'feat' is kept: $why"
+    [ "$(grep -c 'is kept' "$W/err")" = 1 ] && ok || bad "not exactly one kept line: $(cat "$W/err")"
+    b=$(posted_body '^POST .*/merge ')
+    [ "$(jq -r .delete_branch_after_merge <<<"$b")" = false ] && ok || bad "delete flag: $b"
+    stop
+  done <<'KEEP'
+.branches.feat.protected=true|the branch is protected
+.repo.default_branch="feat"|it is the repository's default branch
+.prs["7"].head_repo="fork/r"|its head is not in o/r
+.prs["7"].head_repo=null|its head is not in o/r
+del(.branches.feat)|the branch cannot be read
+.fail=[{match:"GET /repos/o/r/branches/",code:500,message:"x"}]|the branch cannot be read
+.branches.feat={}|the branch's protection cannot be told
+.branches.feat.protected="false"|the branch's protection cannot be told
+.branches.feat.protected=null|the branch's protection cannot be told
+del(.repo)|the repository's default branch cannot be read
+.fail=[{match:"GET /repos/o/r$",code:500,message:"x"}]|the repository's default branch cannot be read
+.repo={}|the repository's default branch cannot be told
+.repo.default_branch=5|the repository's default branch cannot be told
+KEEP
+  fin
+
+  case_ "head branch: the head repository's name is compared without case; --keep-branch asks nothing and says nothing"
+  sc '.prs["7"].head_repo="O/R"'; start
+  M --context "$CTX"; expect_rc 0; expect_not_in err "kept"
+  b=$(posted_body '^POST .*/merge ')
+  [ "$(jq -r .delete_branch_after_merge <<<"$b")" = true ] && ok || bad "delete flag: $b"
+  stop
+  sc '.branches.feat.protected=true'; start
+  M --context "$CTX" --keep-branch; expect_rc 0; expect_not_in err "kept"
+  expect_count '/branches/' 0; expect_count '^GET /api/v1/repos/o/r ' 0
+  b=$(posted_body '^POST .*/merge ')
+  [ "$(jq -r .delete_branch_after_merge <<<"$b")" = false ] && ok || bad "delete flag: $b"
   fin
 }
 
