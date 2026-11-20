@@ -323,6 +323,20 @@ g_lib() {
   M --context "$CTX"; expect_rc 0; expect_in out "merged $MC"
   rm -f "$W/home/.jq"; fin
 
+  case_ "a jq in a mise shims directory is skipped: the next jq on PATH is used, and a shim alone is no jq"
+  local t; mkdir -p "$W/mise/shims" "$W/shimonly"
+  printf '#!/bin/bash\necho "mise ERROR Config files are not trusted" >&2; exit 1\n' >"$W/mise/shims/jq"; chmod +x "$W/mise/shims/jq"
+  sc; start
+  EXTRA_ENV=(PATH="$W/mise/shims:$W/bin:$PATH0"); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 0; expect_in out "merged $MC"; expect_not_in err "mise ERROR"
+  stop; sc; start
+  for t in bash env timeout sed grep tr head tail cat stat id sort uniq wc mv rm mkdir sleep readlink realpath dirname curl; do
+    ln -sf "$(PATH="$W/bin:$PATH0" type -P "$t")" "$W/shimonly/$t"
+  done
+  EXTRA_ENV=(PATH="$W/mise/shims:$W/shimonly"); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 2; expect_in err "jq not found on PATH"; expect_no_request
+  fin
+
   case_ "jq missing, curl missing, or a curl older than 7.84 or of no known version: exit 2 before any request"
   sc; start
   mkdir -p "$W/nojq" "$W/oldcurl"
