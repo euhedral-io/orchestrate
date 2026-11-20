@@ -955,6 +955,38 @@ g_merge() {
   done
   fin
 
+  # mutant FORGE_LIB_SED PR_MERGE_SED: copies of forge-lib.sh and pr-merge in $W/mut with a sed program applied
+  # to each; the scripts under test are not changed.
+  mutant() {
+    rm -rf "$W/mut"; mkdir "$W/mut"
+    sed -e "$1" "$SCRIPTS/forge-lib.sh" >"$W/mut/forge-lib.sh"; sed -e "$2" "$SCRIPTS/pr-merge" >"$W/mut/pr-merge"; chmod +x "$W/mut/pr-merge"
+  }
+  local s0=$SCRIPTS
+  case_ "the last guard: with the FUNCNEST line taken out of a copy of forge-lib.sh, FUNCNEST=4 drops check_pr, and the merge request is not sent (flags exported by the caller are not taken)"
+  mutant '/^unset -v FUNCNEST BASH_COMPAT; set +o posix$/d' ''
+  ! grep -q 'FUNCNEST BASH_COMPAT' "$W/mut/forge-lib.sh" && ok || bad "the copy still has the FUNCNEST line"
+  sc '.prs["7"].labels=[{name:"final"}]'; start
+  SCRIPTS=$W/mut; EXTRA_ENV=(FUNCNEST=4 pr_checked=1 st_checked=1); M --no-checks; EXTRA_ENV=(X_UNUSED=1); SCRIPTS=$s0
+  expect_rc 3; expect_in err "refused: the checks did not complete; no merge request was sent"; expect_not_in err "label 'final'"
+  expect_count '^POST ' 0; expect_not_in out "merged"; fin
+
+  case_ "the last guard: a copy of pr-merge whose check_statuses returns at once does not send the merge request"
+  mutant '' '/^  local c st rc=0$/a\  return 0'
+  ! cmp -s "$SCRIPTS/pr-merge" "$W/mut/pr-merge" && ok || bad "the copy of pr-merge is unchanged"
+  sc '.statuses=[{id:1,context:$ctx,status:"failure"}]'; start
+  SCRIPTS=$W/mut; EXTRA_ENV=(pr_checked=1 st_checked=1); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1); SCRIPTS=$s0
+  expect_rc 3; expect_in err "refused: the checks did not complete; no merge request was sent"; expect_not_in err "is failure"
+  expect_count '/statuses' 0; expect_count '^POST ' 0; fin
+
+  case_ "the last guard: a copy of pr-merge whose check_pr returns at once on a retry does not send the merge again (the flags are reset before every retry)"
+  mutant '' '/^  local again=\${1:-0} /a\  [ "$again" = 0 ] || return 0'
+  ! cmp -s "$SCRIPTS/pr-merge" "$W/mut/pr-merge" && ok || bad "the copy of pr-merge is unchanged"
+  sc '.merge_replies=[[405,"Please try again later"],[200,""]]'; start
+  SCRIPTS=$W/mut; M --context "$CTX"; SCRIPTS=$s0
+  expect_rc 3; expect_in err "refused: the checks did not complete; nothing was merged by this call"
+  expect_count '^POST .*/merge ' 1; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 1; expect_not_in out "merged"
+  rm -rf "$W/mut"; fin
+
   case_ "refusal 4: labels that are not an array of objects with a string name are a refusal, on the PR and on the issue"
   for t in '["final"]' '["bug"]' '[1,2]' '[{id:1}]' '[{name:null}]' '[{name:5}]' '[null]' '[{name:"bug"},null]' '[{name:"bug"},"x"]' '[[{name:"final"}]]' '{name:"bug"}' '"bug"' 'null' '5' 'true'; do
     sc ".prs[\"7\"].labels=$t"; start

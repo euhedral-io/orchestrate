@@ -26,7 +26,8 @@
 #     OWNER/REPO#N, !N, OWNER/REPO!N, an issue, pull or merge request URL), a Co-Authored-By: line,
 #     "Generated with [Claude" / "Generated with Claude" or a claude.ai/code/session link;
 #   8 a named context's newest status is not success (or has none);
-#   9 the merge title built from the branch names has such a reference or attribution (a branch called fix-#12).
+#   9 the merge title built from the branch names has such a reference or attribution (a branch called fix-#12);
+#  10 the checks of 2-6 and 8 did not run to their end (a last guard before every merge request).
 # The head branch is deleted by the merge unless --keep-branch. It is kept, with one line on stderr saying
 # why, when the PR's head is not in OWNER/REPO, the branch is protected or is the repository's default
 # branch, or when any of this cannot be read (GET .../branches/<head>, field protected; GET .../repos/OWNER/REPO,
@@ -110,6 +111,9 @@ retries=5 delay=3   # retries of a 405 "try again later", and the seconds before
 REREADS=6 reread_delay=5   # reads of the PR after an outcome that may still complete (the first at once), and the seconds between them
 
 sent=0   # 1 once a merge request has been sent
+# 1 once check_pr / check_statuses ran to their last statement; set here, so a value from the environment is
+# never taken, and set to 0 again before every retry's checks
+pr_checked=0 st_checked=0
 refuse() {
   if [ "$sent" = 0 ]; then echo "$PROG: refused: $*; no merge request was sent" >&2
   else echo "$PROG: refused: $*; nothing was merged by this call" >&2; fi
@@ -172,6 +176,7 @@ check_pr() {
   { [ -n "$head_ref" ] && [ -n "$base_ref" ]; } || die 1 "the PR has no head or base branch name"
   [ "$base_ref" = "$want_base" ] || refuse "the PR's base branch is '$base_ref', not the expected '$want_base'"
   head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pull" 2>/dev/null) || head_repo=""
+  pr_checked=1
 }
 
 # check_statuses: refusal 8, one read of the head commit's statuses
@@ -188,6 +193,7 @@ check_statuses() {
     st=$(ctx_state "$STATUSES" "$c") || refuse "a status of '$c' has no numeric id, so the newest one cannot be told"
     [ "$st" = success ] || refuse "the status '$c' is ${st:-missing}, not success"
   done
+  st_checked=1
 }
 
 # build_payload: decide whether the head branch is deleted, check the merge title, and set PAYLOAD. Run before
@@ -293,6 +299,13 @@ open_outcome() {
 
 attempt=0
 while :; do
+  # The checks must have run to their end. Builtins only, so nothing here can be skipped the way a function
+  # call can be.
+  if [ "$pr_checked" != 1 ] || { [ "$nochecks" = 0 ] && [ "$st_checked" != 1 ]; }; then
+    if [ "$sent" = 0 ]; then echo "$PROG: refused: the checks did not complete; no merge request was sent" >&2
+    else echo "$PROG: refused: the checks did not complete; nothing was merged by this call" >&2; fi
+    _FORGE_DONE=1; exit 3
+  fi
   sent=1 FORGE_FAIL_CODE=6
   api_raw POST "/repos/$repo/pulls/$pr/merge" "$PAYLOAD"
   if [ "$API_RC" != 0 ]; then
@@ -309,6 +322,7 @@ while :; do
     if [ "$attempt" -lt "$retries" ]; then
       attempt=$((attempt + 1))
       sleep "$delay"
+      pr_checked=0 st_checked=0
       check_pr 1
       check_statuses
       build_payload
