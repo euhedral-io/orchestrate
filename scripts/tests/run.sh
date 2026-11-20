@@ -158,11 +158,10 @@ g_lib() {
     [pr-wait]="o/r 7 --sha ${SHA:0:7} --context x" [pr-merge]="o/r 7 --sha $SHA --message-file $W/msg --no-checks"
     [job-log]="o/r 5 --out $W/xt-out")
   for s in pr-open pr-wait pr-merge job-log; do
-    # shellcheck disable=SC2086  # the argument strings hold no spaces inside a value
-    RC=0; env -u SHELLOPTS HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 bash -x "$SCRIPTS/$s" ${xargs[$s]} >"$W/out" 2>"$W/err" || RC=$?
+    read -ra xa <<<"${xargs[$s]}"
+    RC=0; env -u SHELLOPTS HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 bash -x "$SCRIPTS/$s" "${xa[@]}" >"$W/out" 2>"$W/err" || RC=$?
     expect_rc 2; expect_in err "xtrace"; expect_token_nowhere
-    # shellcheck disable=SC2086
-    RC=0; env SHELLOPTS=xtrace HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/$s" ${xargs[$s]} >"$W/out" 2>"$W/err" || RC=$?
+    RC=0; env SHELLOPTS=xtrace HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/$s" "${xa[@]}" >"$W/out" 2>"$W/err" || RC=$?
     expect_rc 2; expect_in err "xtrace"; expect_token_nowhere
   done
   [ ! -e "$W/xt-out" ] && ok || bad "job-log made its directory"
@@ -915,7 +914,40 @@ g_joblog() {
   case_ "job-log: equal safe names get the job id; job list pages"
   jsc '.cap=1 | .jobs["5"]=[{id:30,name:"a b",conclusion:"failure"},{id:31,name:"a_b",conclusion:"failure"},{id:32,name:"c",conclusion:"failure"}] | .logs={"30":"1\n","31":"2\n","32":"3\n"}'; start; rm -rf "$out"
   run job-log o/r 5 --out "$out"; expect_rc 0
-  [ -f "$out/5-a_b.log" ] && [ -f "$out/5-a_b-31.log" ] && [ -f "$out/5-c.log" ] && ok || bad "files: $(ls "$out")"
+  [ "$(cat "$out/5-a_b-30.log")" = 1 ] && [ "$(cat "$out/5-a_b-31.log")" = 2 ] && [ "$(cat "$out/5-c.log")" = 3 ] && [ "$(find "$out" -type f | wc -l)" = 3 ] && ok || bad "files: $(ls "$out")"
+  fin
+
+  case_ "job-log: a job literally named like another job's suffixed file cannot overwrite it (every file of the run then starts with its id)"
+  jsc '.jobs["5"]=[{id:30,name:"a b",conclusion:"failure"},{id:31,name:"a_b",conclusion:"failure"},{id:32,name:"a_b-31",conclusion:"failure"},{id:33,name:"z",conclusion:"failure"}] | .logs={"30":"1\n","31":"2\n","32":"3\n","33":"4\n"}'; start; rm -rf "$out"
+  run job-log o/r 5 --out "$out"; expect_rc 0
+  [ "$(cat "$out/5-30-a_b.log")" = 1 ] && [ "$(cat "$out/5-31-a_b.log")" = 2 ] && [ "$(cat "$out/5-32-a_b-31.log")" = 3 ] && [ "$(cat "$out/5-33-z.log")" = 4 ] && [ "$(find "$out" -type f | wc -l)" = 4 ] && ok || bad "files: $(ls "$out")"
+  stop
+  jsc '.jobs["5"]=[{id:32,name:"a_b-31",conclusion:"failure"},{id:31,name:"a_b",conclusion:"failure"},{id:30,name:"a b",conclusion:"failure"}] | .logs={"30":"1\n","31":"2\n","32":"3\n"}'; start; rm -rf "$out"
+  run job-log o/r 5 --out "$out"; expect_rc 0; [ "$(find "$out" -type f | wc -l)" = 3 ] && ok || bad "files: $(ls "$out")"
+  fin
+
+  case_ "job-log refuses to write through a symbolic link, in the directory or in a file name (exit 1, the path is named, nothing is written)"
+  jsc; start; rm -rf "$out" "$W/real" "$W/victim" "$W/dirlink"
+  mkdir "$W/real"; ln -s "$W/real" "$W/dirlink"
+  run job-log o/r 5 --out "$W/dirlink"; expect_rc 1; expect_in err "symbolic link"; expect_in err "$W/dirlink"
+  [ -z "$(ls "$W/real")" ] && ok || bad "wrote through the directory link: $(ls "$W/real")"
+  expect_count '/logs' 0
+  mkdir "$out"; printf 'keep\n' >"$W/victim"; ln -s "$W/victim" "$out/5-docs.log"
+  run job-log o/r 5 --out "$out"; expect_rc 1; expect_in err "symbolic link"; expect_in err "$out/5-docs.log"
+  [ "$(cat "$W/victim")" = keep ] && ok || bad "the victim was written: $(cat "$W/victim")"
+  [ ! -e "$out/5-build__x86__test.log" ] && ok || bad "another file was written before the refusal"
+  expect_count '/logs' 0
+  rm -f "$out/5-docs.log"; ln -s "$W/nonexistent-target" "$out/5-docs.log"
+  run job-log o/r 5 --out "$out"; expect_rc 1; expect_in err "symbolic link"; [ ! -e "$W/nonexistent-target" ] && ok || bad "a dangling link was followed"
+  rm -f "$out/5-docs.log"; mkdir "$out/5-docs.log"
+  run job-log o/r 5 --out "$out"; expect_rc 1; expect_in err "not a regular file"
+  rm -rf "$out/5-docs.log"; printf 'x\n' >"$W/plainfile"
+  run job-log o/r 5 --out "$W/plainfile"; expect_rc 1; expect_in err "not a directory"
+  fin
+
+  case_ "job-log overwrites a regular file of an earlier run"
+  jsc; start; rm -rf "$out"; mkdir "$out"; printf 'old\n' >"$out/5-docs.log"
+  run job-log o/r 5 --out "$out"; expect_rc 0; [ "$(cat "$out/5-docs.log")" = "docs broke" ] && ok || bad "not overwritten: $(cat "$out/5-docs.log")"
   fin
 
   case_ "job-log usage errors exit 2 with no request"

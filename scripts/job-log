@@ -7,17 +7,23 @@
 # RUN_ID is the run's id (the number in the API, GET .../actions/runs/{run}). With --sha (the full
 # 40-hex sha) the newest run of that commit is taken (the runs list filtered by head_sha, highest id).
 # Every failed job (conclusion failure or timed_out) is written to DIR/<run-id>-<job name>.log, with
-# every character outside A-Z a-z 0-9 . _ - replaced by _ (a second job with the same safe name gets
-# its job id appended). --job NAME takes the job of that exact name whatever its conclusion. The last
-# N lines (default 60) of each log are printed under a line "== <path> ==".
-# DIR is created when it is missing.
+# every character outside A-Z a-z 0-9 . _ - replaced by _. Jobs whose safe names are equal get
+# DIR/<run-id>-<safe name>-<job id>.log; if even that would give two jobs one name (a job literally
+# called "a_b-31"), every file of the run is DIR/<run-id>-<job id>-<safe name>.log, which cannot clash.
+# The whole set of names is checked before anything is written, so no file of a run overwrites another file
+# of the same run. --job NAME takes the job of that exact name whatever its conclusion. The last N lines
+# (default 60) of each log are printed under a line "== <path> ==".
+# DIR is created when it is missing. DIR itself, or a file to be written in it, that is a symbolic link
+# is refused (exit 1, the path is named, nothing is written): the script never writes through a link.
+# A regular file of an earlier run with the same name is overwritten.
 #
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
 # must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
 #
 # Exit codes: 0 at least one log was written; 1 the run has no failed job (or no job of that name), no
-#             run was found, or an HTTP or network error; 2 usage error.
+#             run was found, an HTTP or network error, or a symbolic link where a file or DIR would go;
+#             2 usage error.
 # A job whose log cannot be read prints an error on stderr and is skipped; the exit code is still 0
 # when another log was written.
 set -euo pipefail
@@ -72,25 +78,50 @@ else
   what="run $run has no failed job"
 fi
 [ "$(jq 'length' <<<"$picked")" != 0 ] || die 1 "$what"
-mkdir -p "$out"
+[ ! -L "$out" ] || die 1 "refusing to write through a symbolic link: $out"
+[ ! -e "$out" ] || [ -d "$out" ] || die 1 "$out exists and is not a directory"
 
-written=0
-declare -A used=()
+# the final names of the whole set, checked before anything is written
+declare -a ids=() names=() files=()
 while IFS=$'\t' read -r id name; do
   is_uint "$id" || { echo "$PROG: a job has no numeric id" >&2; continue; }
   safe=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')
   [ -n "$safe" ] || safe=job
-  file=$out/$run-$safe.log
-  [ -z "${used[$file]:-}" ] || file=$out/$run-$safe-$id.log
-  used[$file]=1
+  ids+=("$id"); names+=("$safe")
+done < <(jq -r '.[] | [.id, .name] | @tsv' <<<"$picked")
+[ "${#ids[@]}" -gt 0 ] || die 1 "no job has a numeric id"
+# distinct_files MODE: fills files[]; MODE plain: jobs with equal safe names get the id appended; MODE ids:
+# every name starts with the id. Fails when two names are still equal.
+distinct_files() {
+  local mode=$1 i
+  declare -A seen=()
+  files=()
+  for i in "${!ids[@]}"; do seen[${names[$i]}]=$((${seen[${names[$i]}]:-0} + 1)); done
+  for i in "${!ids[@]}"; do
+    if [ "$mode" = ids ]; then files+=("$out/$run-${ids[$i]}-${names[$i]}.log")
+    elif [ "${seen[${names[$i]}]}" -gt 1 ]; then files+=("$out/$run-${names[$i]}-${ids[$i]}.log")
+    else files+=("$out/$run-${names[$i]}.log"); fi
+  done
+  [ -z "$(printf '%s\0' "${files[@]}" | sort -z | uniq -zd | head -c 1)" ]
+}
+distinct_files plain || distinct_files ids || die 1 "cannot find distinct names for the logs"
+for f in "${files[@]}"; do
+  [ ! -L "$f" ] || die 1 "refusing to write through a symbolic link: $f"
+  [ ! -e "$f" ] || [ -f "$f" ] || die 1 "$f exists and is not a regular file"
+done
+mkdir -p "$out"
+
+written=0
+for i in "${!ids[@]}"; do
+  id=${ids[$i]} file=${files[$i]}
   api GET "/repos/$repo/actions/jobs/$id/logs"
   if [[ $API_CODE != 2* ]]; then
-    echo "$PROG: job '$name': HTTP $API_CODE: $(api_message)" >&2
+    echo "$PROG: job $id: HTTP $API_CODE: $(api_message)" >&2
     continue
   fi
   printf '%s\n' "$API_BODY" >"$file"
   written=$((written + 1))
   echo "== $file =="
   tail -n "$tail_n" "$file"
-done < <(jq -r '.[] | [.id, .name] | @tsv' <<<"$picked")
+done
 [ "$written" -gt 0 ] || die 1 "no log could be read"
