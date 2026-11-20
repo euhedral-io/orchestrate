@@ -8,7 +8,7 @@
 # (required: a PR that was re-pointed after the review is refused). Each --context is the exact name of a
 # commit status that must be "success" now (one read, no waiting; same reading as pr-wait: the newest status by
 # numeric id, requested with sort=leastindex, one row per id, the count checked against the X-Total-Count of
-# the last page, 3 reads 2 s apart at most; a status of a named context without a numeric id, or a count that
+# the last page, 3 reads 2 s apart at most; a status without a numeric id, of any context, or a count that
 # does not add up, is a refusal).
 # --no-checks says that no status is required; one of the two is mandatory. The merge commit gets the title
 # "Merge branch '<head>' into '<base>'" and the text of FILE as its message; the file is read once, and what

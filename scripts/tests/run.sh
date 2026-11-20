@@ -748,14 +748,20 @@ g_wait() {
   run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 4
   fin
 
-  case_ "pr-wait: a status without a numeric id is an error (exit 1), never a guess from the list order"
+  case_ "pr-wait: a status without a numeric id, of any context, makes the read not count (read again, then exit 5 at the timeout), never a guess from the list order"
   local bad
-  for bad in '{context:"'"$A"'",status:"success"}' '{id:"9",context:"'"$A"'",status:"success"}' '{id:null,context:"'"$A"'",status:"success"}'; do
+  for bad in '{context:"'"$A"'",status:"success"}' '{id:"9",context:"'"$A"'",status:"success"}' '{id:null,context:"'"$A"'",status:"success"}' '{context:"other",status:"failure"}'; do
     sc ".statuses=[{id:2,context:\"$A\",status:\"failure\"},$bad]"; start
-    run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 1; expect_in err "no numeric id"; stop
+    run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 5
+    expect_in err "the last poll failed: the statuses of ${SHA:0:12} cannot be counted: 1 row(s) of the list have no numeric id"
+    expect_count '/statuses\?sort=leastindex&page=1&' 3; expect_sleeps "2 2"; stop
   done
   sc ".statuses=[{context:\"other\",status:\"failure\"},{id:1,context:\"$A\",status:\"success\"}]"; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 5; expect_in err "no numeric id"; expect_not_in out "success"; stop
+  # a row without an id read on both pages stands in for a row written between them (id 4, a failure) that the
+  # pages never show: the count would add up (2 ids + 2 rows without one = 4); the read must not count
+  sc ".status_reads=[{pages:[[{id:3,context:\"y\",status:\"success\"},{context:\"x\",status:\"success\"}],[{context:\"x\",status:\"success\"},{id:1,context:\"$A\",status:\"success\"}]],totals:[3,4]}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 5; expect_in err "2 row(s) of the list have no numeric id"; expect_not_in out "success"
   fin
 
   case_ "pr-wait: --interval below 1 is refused"
@@ -1118,15 +1124,17 @@ g_merge() {
   M --context "$CTX"; expect_rc 6; expect_in err "does not say merged"
   fin
 
-  case_ "refusal 7: a status of a named context without a numeric id is a refusal, never a guess from the list order"
-  for t in '{context:$ctx,status:"success"}' '{id:"10",context:$ctx,status:"success"}' '{id:null,context:$ctx,status:"success"}' '{id:[3],context:$ctx,status:"success"}'; do
+  case_ "refusal 7: a status without a numeric id, of any context, makes the read not count: a refusal after 3 reads, never a guess from the list order"
+  for t in '{context:$ctx,status:"success"}' '{id:"10",context:$ctx,status:"success"}' '{id:null,context:$ctx,status:"success"}' '{id:[3],context:$ctx,status:"success"}' '{context:"other",status:"failure"}'; do
     sc ".statuses=[{id:2,context:\$ctx,status:\"failure\"},$t]"; start
-    M --context "$CTX"; expect_rc 3; expect_in err "no numeric id"; expect_no_merge; stop
+    M --context "$CTX"; expect_rc 3; expect_in err "1 row(s) of the list have no numeric id"; expect_no_merge; expect_count '/statuses\?sort=leastindex&page=1&' 3; stop
     sc ".statuses=[$t,{id:2,context:\$ctx,status:\"failure\"}]"; start
     M --context "$CTX"; expect_rc 3; expect_no_merge; stop
   done
   sc '.statuses=[{context:"other",status:"failure"},{id:1,context:$ctx,status:"success"}]'; start
-  M --context "$CTX"; expect_rc 0; fin
+  M --context "$CTX"; expect_rc 3; expect_in err "no numeric id"; expect_no_merge; stop
+  sc ".status_reads=[{pages:[[{id:3,context:\"y\",status:\"success\"},{context:\"x\",status:\"success\"}],[{context:\"x\",status:\"success\"},{id:1,context:\$ctx,status:\"success\"}]],totals:[3,4]}]"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "2 row(s) of the list have no numeric id"; expect_no_merge; fin
 
   case_ "refusal 6: references (#N, !N, issue or pull links) and attribution in the message; ordinary text passes"
   sc; start

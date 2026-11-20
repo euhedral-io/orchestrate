@@ -79,8 +79,7 @@ Exit codes of pr-open, pr-wait, pr-merge and job-log:
         pr-open   nothing was created: an HTTP or network error before the create request (the labels), a
                   --label that is missing or ambiguous, the create request could not be sent (curl exit 6 or 7)
                   or was answered 4xx
-        pr-wait   a named context is not green; the PR is closed or merged; a status of a named context has
-                  no numeric id
+        pr-wait   a named context is not green; the PR is closed or merged
         pr-merge  nothing this call sent can have merged: an HTTP or network error, or a reply that cannot be
                   used, before the merge request; curl could not send it (exit 6 or 7); or an error after merge
                   requests that were all answered 405 "try again later"
@@ -233,17 +232,17 @@ api_error_text() {
 
 # get_statuses OWNER/REPO SHA: every status of the commit as one JSON array in the variable STATUSES. The list
 # is requested with an explicit order (sort=leastindex) and its pages are read until an empty one; rows with the
-# same numeric id are kept once. The read counts only when every page has a numeric X-Total-Count header and
-# the number of distinct rows equals the header of the last page (the empty one, sent after every row was
-# read: a status is never deleted, so the rows read are a subset of that count, and an equal count means none
-# was missed). Otherwise the whole list is read again after STATUS_PAUSE seconds, up to STATUS_READS reads in
+# same numeric id are kept once. The read counts only when every row has a numeric id (a row without one cannot
+# be told from a row read twice), every page has a numeric X-Total-Count header and the number of distinct rows
+# equals the header of the last page (the empty one, sent after every row was read: a status is never
+# deleted, so the rows read are a subset of that count, and an equal count means none was missed). Otherwise the whole list is read again after STATUS_PAUSE seconds, up to STATUS_READS reads in
 # all. Returns 0; or 1 with STATUS_ERR set when no read counts; or 2 with STATUS_ERR set on an HTTP or network
 # error or a reply that is no list. It never exits.
 # shellcheck disable=SC2034  # STATUSES and STATUS_ERR are read by the scripts that source this file
 STATUSES="" STATUS_ERR=""
 # shellcheck disable=SC2034
 get_statuses() {
-  local path="/repos/$1/commits/$2/statuses" nread=0 p all items n total distinct e prev nohdr
+  local path="/repos/$1/commits/$2/statuses" nread=0 p all items n total distinct e prev nohdr noid
   STATUSES="" STATUS_ERR=""
   while [ "$nread" -lt "$STATUS_READS" ]; do
     [ "$nread" = 0 ] || sleep "$STATUS_PAUSE"
@@ -265,10 +264,13 @@ get_statuses() {
       prev=$items
       p=$((p + 1))
     done
-    all=$(jq -c '([.[] | select((.id | type) == "number")] | unique_by(.id)) + [.[] | select((.id | type) != "number")]' <<<"$all")
-    distinct=$(jq 'length' <<<"$all")
-    if [ "$nohdr" = 0 ] && [ "$total" = "$distinct" ]; then STATUSES=$all; return 0; fi
-    if [ "$nohdr" = 1 ]; then
+    noid=$(jq '[.[] | select((.id | type) != "number")] | length' <<<"$all") || noid=""
+    all=$(jq -c '[.[] | select((.id | type) == "number")] | unique_by(.id)' <<<"$all") || all=""
+    distinct=$(jq 'length' <<<"$all") || distinct=""
+    if [ "$noid" = 0 ] && [ "$nohdr" = 0 ] && [ -n "$distinct" ] && [ "$total" = "$distinct" ]; then STATUSES=$all; return 0; fi
+    if [ "$noid" != 0 ]; then
+      STATUS_ERR="the statuses of ${2:0:12} cannot be counted: ${noid:-some} row(s) of the list have no numeric id"
+    elif [ "$nohdr" = 1 ]; then
       STATUS_ERR="the statuses of ${2:0:12} cannot be counted: a page of the list has no numeric X-Total-Count header"
     else
       STATUS_ERR="the statuses of ${2:0:12} do not add up: $distinct distinct rows read, the X-Total-Count of the last page says $total"
