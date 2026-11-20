@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Open a pull request on the forge (Gitea). A draft unless --ready.
+#
+#   pr-open OWNER/REPO --head BRANCH --base BRANCH --title TITLE --body-file FILE
+#           [--ready] [--label NAME]... [--promotion]
+#
+# A draft is a title with the prefix "WIP: " (Gitea has no other draft mark); --ready leaves it off. Give
+# the title without a prefix; a title that starts with WIP: or [WIP] is refused.
+# Unless --promotion is given the title must end with an issue reference "(#N)" or "(OWNER/REPO#N)" and
+# the last non-empty line of the body must be "Closes #N" or "Closes OWNER/REPO#N". With --promotion
+# neither is required and a body with a "Closes" line is refused. A title or body with an attribution
+# line (Co-Authored-By:, Generated with) or a session link is always refused.
+# --label NAME (repeatable): each name must exist exactly once among the repo's labels, or nothing is created.
+# Prints "<number> <html_url>" on one line.
+#
+# Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
+# GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
+# must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
+#
+# Exit codes: 0 opened; 1 HTTP or network error, or a label that is missing or ambiguous (nothing created);
+#             2 usage error, or a refused title/body/token file/URL (nothing sent).
+set -euo pipefail
+PROG="pr-open"
+# shellcheck source=forge-lib.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/forge-lib.sh"
+
+repo="" head="" base="" title="" body_file="" ready=0 promotion=0
+declare -a labels=() pos=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage_print "$0"; exit 0 ;;
+    --head) need_val "$1" $#; head=$2; shift 2 ;;
+    --base) need_val "$1" $#; base=$2; shift 2 ;;
+    --title) need_val "$1" $#; title=$2; shift 2 ;;
+    --body-file) need_val "$1" $#; body_file=$2; shift 2 ;;
+    --label) need_val "$1" $#; labels+=("$2"); shift 2 ;;
+    --ready) ready=1; shift ;;
+    --promotion) promotion=1; shift ;;
+    -*) die 2 "unknown argument: $1" ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+[ "${#pos[@]}" = 1 ] || die 2 "expected exactly one OWNER/REPO (see --help)"
+repo=${pos[0]}
+is_repo "$repo" || die 2 "the repo must be OWNER/REPO"
+[ -n "$head" ] || die 2 "--head is required"
+[ -n "$base" ] || die 2 "--base is required"
+[ -n "$title" ] || die 2 "--title is required"
+[ -n "$body_file" ] || die 2 "--body-file is required"
+[ -f "$body_file" ] && [ -r "$body_file" ] || die 2 "the body file is missing or unreadable"
+case $title in *$'\n'*) die 2 "the title has a line break" ;; esac
+shopt -s nocasematch
+[[ $title == "WIP:"* || $title == "[WIP]"* ]] && die 2 "the title already has a WIP mark; the draft mark is added from the flags"
+shopt -u nocasematch
+
+why=$(printf '%s\n' "$title" | forbidden_text)
+[ -z "$why" ] || die 2 "refused: the title: $why"
+why=$(forbidden_text <"$body_file")
+[ -z "$why" ] || die 2 "refused: the body: $why"
+if [ "$promotion" = 1 ]; then
+  ! grep -qiE '^[[:space:]]*closes\b' "$body_file" || die 2 "refused: a promotion body must not have a Closes line"
+else
+  [[ $title =~ \(#[0-9]+\)$ || $title =~ \([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+\)$ ]] \
+    || die 2 "refused: the title must end with an issue reference (#N) or (OWNER/REPO#N)"
+  last=$(grep -v '^[[:space:]]*$' "$body_file" | tail -n 1 | sed 's/[[:space:]]*$//' || true)
+  [[ $last =~ ^Closes\ (#[0-9]+|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+)$ ]] \
+    || die 2 "refused: the last non-empty line of the body must be 'Closes #N' or 'Closes OWNER/REPO#N'"
+fi
+
+forge_init
+
+ids='[]'
+if [ "${#labels[@]}" -gt 0 ]; then
+  all=$(get_all "/repos/$repo/labels")
+  for name in "${labels[@]}"; do
+    found=$(jq -c --arg n "$name" '[.[] | select(.name == $n) | .id]' <<<"$all")
+    count=$(jq 'length' <<<"$found")
+    [ "$count" = 1 ] || die 1 "the label '$name' exists $count times in $repo (must be exactly once); nothing was created"
+    ids=$(jq -c --argjson f "$found" '. + $f' <<<"$ids")
+  done
+fi
+send_title=$title
+[ "$ready" = 1 ] || send_title="WIP: $title"
+payload=$(jq -n -c --arg h "$head" --arg b "$base" --arg t "$send_title" --rawfile body "$body_file" --argjson l "$ids" \
+  '{head: $h, base: $b, title: $t, body: $body, labels: $l}')
+api_ok POST "/repos/$repo/pulls" "$payload"
+out=$(jq -r '"\(.number) \(.html_url)"' <<<"$API_BODY" 2>/dev/null) || die 1 "the reply is not a pull request"
+[[ $out =~ ^[0-9]+\  ]] || die 1 "the reply has no pull request number"
+printf '%s\n' "$out"

@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Wait until the named commit statuses of a pull request's head are all green.
+#
+#   pr-wait OWNER/REPO PR --sha PREFIX --context C [--context C]... [--timeout S] [--interval S]
+#
+# PREFIX is the start (at least 7 hex digits) of the head sha you expect. Each --context is the exact
+# name of a commit status (it may contain spaces and parentheses, e.g. "ci / ci-ok (pull_request)");
+# at least one is required. Branch protection is not looked up.
+# Every poll re-reads the PR (its head must still start with PREFIX) and every page of the head commit's
+# statuses; per context the newest status (highest id) counts. A context with no status yet or
+# "pending" keeps the wait going; "success" is green; "failure", "error" or anything else (a skipped job's
+# status too) is not green. It is never green before every named context has a status.
+# --interval (default 20) is the pause between polls in seconds, --timeout (default 3600) the total wait.
+#
+# Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
+# GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
+# must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
+#
+# Exit codes: 0 every named context is success; 1 a named context is not green (it is printed), or an
+#             HTTP or network error; 2 usage error; 3 head moved (the PR's head no longer starts with
+#             PREFIX); 4 timeout (the contexts still missing or pending are printed).
+set -euo pipefail
+PROG="pr-wait"
+# shellcheck source=forge-lib.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/forge-lib.sh"
+
+sha="" timeout=3600 interval=20
+declare -a ctxs=() pos=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage_print "$0"; exit 0 ;;
+    --sha) need_val "$1" $#; sha=$2; shift 2 ;;
+    --context) need_val "$1" $#; ctxs+=("$2"); shift 2 ;;
+    --timeout) need_val "$1" $#; timeout=$2; shift 2 ;;
+    --interval) need_val "$1" $#; interval=$2; shift 2 ;;
+    -*) die 2 "unknown argument: $1" ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+[ "${#pos[@]}" = 2 ] || die 2 "expected OWNER/REPO and the PR number (see --help)"
+repo=${pos[0]} pr=${pos[1]}
+is_repo "$repo" || die 2 "the repo must be OWNER/REPO"
+is_uint "$pr" || die 2 "the PR must be a number"
+[[ $sha =~ ^[0-9a-fA-F]{7,40}$ ]] || die 2 "--sha must be 7 to 40 hex digits"
+sha=${sha,,}
+[ "${#ctxs[@]}" -ge 1 ] || die 2 "at least one --context is required"
+is_uint "$timeout" || die 2 "--timeout must be a whole number of seconds"
+is_uint "$interval" || die 2 "--interval must be a whole number of seconds"
+
+forge_init
+
+start=$SECONDS
+while :; do
+  api_ok GET "/repos/$repo/pulls/$pr"
+  head=$(jq -r '.head.sha // ""' <<<"$API_BODY")
+  [[ $head =~ ^[0-9a-f]{40}$ ]] || die 1 "the PR has no readable head sha"
+  [[ $head == "$sha"* ]] || die 3 "head moved: the PR head is now ${head:0:12}, not $sha"
+  statuses=$(get_all "/repos/$repo/commits/$head/statuses")
+  bad=0 waiting=()
+  for c in "${ctxs[@]}"; do
+    st=$(ctx_state "$statuses" "$c")
+    case $st in
+      success) ;;
+      ""|pending) waiting+=("$c (${st:-no status yet})") ;;
+      *) echo "$PROG: not green: '$c' is $st" >&2; bad=1 ;;
+    esac
+  done
+  [ "$bad" = 0 ] || exit 1
+  if [ "${#waiting[@]}" = 0 ]; then echo "all ${#ctxs[@]} context(s) are success on ${head:0:12}"; exit 0; fi
+  if [ $((SECONDS - start)) -ge "$timeout" ]; then
+    echo "$PROG: timeout after ${timeout}s; still waiting for:" >&2
+    printf '  %s\n' "${waiting[@]}" >&2
+    exit 4
+  fi
+  sleep "$interval"
+done

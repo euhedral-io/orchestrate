@@ -1,0 +1,109 @@
+# shellcheck shell=bash
+# Shared code of the forge scripts (pr-open, pr-wait, pr-merge, job-log). Sourced, never run.
+#
+# The caller sets PROG (its own name) before sourcing and calls forge_init once. What this file does:
+#   - refuses to run under xtrace (set -x, SHELLOPTS=xtrace): a trace would print the token;
+#   - finds the base URL: FORGE_URL, else the first line of ~/.config/forge/url; no URL: exit 2;
+#   - reads the token: key GITEA_AGENTS_TOKEN of ~/gitea/.env. FORGE_ENV_FILE replaces that path and
+#     exists for the tests only. The file must be a regular file owned by you with mode 0600 or 0400;
+#   - sends the token only in a header curl reads from a process substitution, so it is never in an
+#     argument list, and never prints it;
+#   - api / api_ok / get_all: one call, one paged list. A failed call prints the HTTP status and the
+#     reply's message field (never headers) and exits 1.
+case $- in *x*) echo "${PROG:-forge}: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
+case ${SHELLOPS:-} in *xtrace*) echo "${PROG:-forge}: refusing to run with xtrace (SHELLOPTS): it would print the token" >&2; exit 2 ;; esac
+umask 077
+
+LIMIT=50        # Gitea caps a page at 50 by default; a lower server cap is safe because paging runs to an empty page
+MAX_PAGES=500
+API_CODE="" API_BODY="" API="" TOKEN=""
+
+# die CODE MESSAGE...
+die() { local code=$1; shift; echo "$PROG: $*" >&2; exit "$code"; }
+# usage_exit FILE: print the header comment of FILE (from its second line up to "set -euo") and exit 0.
+usage_print() { sed -n '2,/^set -euo/p' "$1" | sed -e '$d' -e 's/^# \{0,1\}//'; }
+# need_val OPTION ARGC: usage error when an option has no value.
+need_val() { [ "$2" -ge 2 ] || die 2 "$1 needs a value"; }
+is_repo() { [[ $1 =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; }
+is_uint() { [[ $1 =~ ^[0-9]+$ ]]; }
+
+forge_init() {
+  local base="" f mode key=GITEA_AGENTS_TOKEN tf
+  command -v jq >/dev/null || die 2 "jq not found"
+  command -v curl >/dev/null || die 2 "curl not found"
+  base=${FORGE_URL-}
+  if [ -z "$base" ]; then
+    f=$HOME/.config/forge/url
+    if [ -r "$f" ]; then IFS= read -r base <"$f" || true; fi
+  fi
+  base=$(printf '%s' "$base" | tr -d '[:space:]')
+  base=${base%/}
+  [ -n "$base" ] || die 2 "no forge URL: set FORGE_URL or put it on the first line of ~/.config/forge/url"
+  [[ $base =~ ^https?://[^/]+(/.*)?$ ]] || die 2 "the forge URL must start with http:// or https://"
+  API=$base/api/v1
+  tf=${FORGE_ENV_FILE:-$HOME/gitea/.env}
+  [ -e "$tf" ] || die 2 "token file not found"
+  [ -f "$tf" ] && [ ! -L "$tf" ] || die 2 "token file must be a regular file"
+  mode=$(stat -c %a "$tf")
+  [ "$mode" = 600 ] || [ "$mode" = 400 ] || die 2 "token file must be mode 0600 or 0400 (is $mode)"
+  [ "$(stat -c %u "$tf")" = "$(id -u)" ] || die 2 "token file must be owned by you"
+  [ "$(grep -c -- "^${key}=" "$tf" || true)" -le 1 ] || die 2 "the key $key appears more than once in the token file"
+  TOKEN=$(sed -n "s/^${key}=//p" "$tf" | head -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")
+  [ -n "$TOKEN" ] || die 2 "no token found in the token file"
+  case $TOKEN in *[[:space:]]*) die 2 "the token contains white space" ;; esac
+}
+
+hdr() { printf 'Authorization: token %s\n' "$TOKEN"; }
+
+# api METHOD PATH [JSON]: one call. Sets API_CODE and API_BODY. A network failure exits 1.
+api() {
+  local out rc=0
+  if [ $# -ge 3 ]; then
+    out=$(curl -sS --max-time 60 -X "$1" -H @<(hdr) -H 'Accept: application/json' -H 'Content-Type: application/json' \
+      --data-binary @- -w '\n%{http_code}' "$API$2" <<<"$3") || rc=$?
+  else
+    out=$(curl -sS --max-time 60 -X "$1" -H @<(hdr) -H 'Accept: application/json' \
+      -w '\n%{http_code}' "$API$2" </dev/null) || rc=$?
+  fi
+  [ "$rc" = 0 ] || die 1 "cannot talk to the forge (curl exit $rc)"
+  API_CODE=${out##*$'\n'}
+  API_BODY=${out%$'\n'*}
+  [[ $API_CODE =~ ^[0-9]{3}$ ]] || die 1 "the forge sent no HTTP status"
+}
+api_message() { jq -r 'if type == "object" then (.message // empty) else empty end' <<<"$API_BODY" 2>/dev/null | tr -d '\r' | head -c 300 || true; }
+fail_http() { local m; m=$(api_message); die 1 "HTTP $API_CODE: ${m:-no message in the reply}"; }
+# api_ok METHOD PATH [JSON]: like api; anything but 2xx prints the status and message and exits 1.
+api_ok() { api "$@"; [[ $API_CODE == 2* ]] || fail_http; }
+
+# get_all PATH [JQ_SELECTOR]: every item of a paged list as one JSON array. The selector picks the array
+# out of the reply (default: the reply itself). Paging runs until an empty page.
+get_all() {
+  local path=$1 sel=${2:-.} p=1 all='[]' items prev="" n sep='?'
+  case $path in *\?*) sep='&' ;; esac
+  while :; do
+    [ "$p" -le "$MAX_PAGES" ] || die 1 "more than $MAX_PAGES pages of $path"
+    api_ok GET "$path${sep}page=$p&limit=$LIMIT"
+    items=$(jq -c "$sel" <<<"$API_BODY" 2>/dev/null) || die 1 "the reply for $path is not JSON"
+    jq -e 'type == "array"' <<<"$items" >/dev/null || die 1 "the reply for $path is not a list"
+    n=$(jq 'length' <<<"$items")
+    [ "$n" != 0 ] || break
+    [ "$items" != "$prev" ] || die 1 "the server ignores paging for $path (page $p repeats page $((p - 1)))"
+    all=$(jq -c -s 'add' <<<"$all $items")
+    prev=$items
+    p=$((p + 1))
+  done
+  printf '%s\n' "$all"
+}
+
+# ctx_state STATUSES CONTEXT: the state of the newest (highest id) status of CONTEXT, "" when there is none.
+ctx_state() { jq -r --arg c "$2" '[.[] | select(.context == $c)] | sort_by(.id) | last | (.status // "") ' <<<"$1"; }
+
+# forbidden_text: reads a text on stdin; prints why it may not be sent ("" when it is fine).
+forbidden_text() {
+  local t
+  t=$(cat)
+  if grep -qiE 'co-authored-by:' <<<"$t"; then echo "it has a Co-Authored-By line"
+  elif grep -qiF 'generated with' <<<"$t"; then echo "it has a Generated-with line"
+  elif grep -qF 'claude.ai/code/session' <<<"$t"; then echo "it has a session link"
+  fi
+}

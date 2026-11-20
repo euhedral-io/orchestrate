@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Save the logs of the failed jobs of a workflow run on the forge (Gitea) and show their last lines.
+#
+#   job-log OWNER/REPO RUN_ID --out DIR [--job NAME] [--tail N]
+#   job-log OWNER/REPO --sha FULL_SHA --out DIR [--job NAME] [--tail N]
+#
+# RUN_ID is the run's id (the number in the API, GET .../actions/runs/{run}). With --sha (the full
+# 40-hex sha) the newest run of that commit is taken (the runs list filtered by head_sha, highest id).
+# Every failed job (conclusion failure or timed_out) is written to DIR/<run-id>-<job name>.log, with
+# every character outside A-Z a-z 0-9 . _ - replaced by _ (a second job with the same safe name gets
+# its job id appended). --job NAME takes the job of that exact name whatever its conclusion. The last
+# N lines (default 60) of each log are printed under a line "== <path> ==".
+# DIR is created when it is missing.
+#
+# Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
+# GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
+# must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
+#
+# Exit codes: 0 at least one log was written; 1 the run has no failed job (or no job of that name), no
+#             run was found, or an HTTP or network error; 2 usage error.
+# A job whose log cannot be read prints an error on stderr and is skipped; the exit code is still 0
+# when another log was written.
+set -euo pipefail
+PROG="job-log"
+# shellcheck source=forge-lib.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/forge-lib.sh"
+
+sha="" out="" job="" tail_n=60
+declare -a pos=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage_print "$0"; exit 0 ;;
+    --sha) need_val "$1" $#; sha=$2; shift 2 ;;
+    --out) need_val "$1" $#; out=$2; shift 2 ;;
+    --job) need_val "$1" $#; job=$2; shift 2 ;;
+    --tail) need_val "$1" $#; tail_n=$2; shift 2 ;;
+    -*) die 2 "unknown argument: $1" ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+[ "${#pos[@]}" -ge 1 ] || die 2 "expected OWNER/REPO (see --help)"
+repo=${pos[0]}
+is_repo "$repo" || die 2 "the repo must be OWNER/REPO"
+run=""
+if [ -n "$sha" ]; then
+  [ "${#pos[@]}" = 1 ] || die 2 "give a run id or --sha, not both"
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || die 2 "--sha must be the full 40-digit lower-case hex sha"
+else
+  [ "${#pos[@]}" = 2 ] || die 2 "give a run id or --sha"
+  run=${pos[1]}
+  is_uint "$run" || die 2 "the run id must be a number"
+fi
+[ -n "$out" ] || die 2 "--out is required"
+is_uint "$tail_n" || die 2 "--tail must be a whole number"
+
+forge_init
+
+if [ -z "$run" ]; then
+  runs=$(get_all "/repos/$repo/actions/runs?head_sha=$sha" '.workflow_runs')
+  run=$(jq -r --arg s "$sha" '[.[] | select(.head_sha == $s)] | sort_by(.id) | last | (.id // "")' <<<"$runs")
+  [ -n "$run" ] || die 1 "no workflow run found for $sha"
+  echo "run $run is the newest run of $sha"
+else
+  api_ok GET "/repos/$repo/actions/runs/$run"
+fi
+jobs=$(get_all "/repos/$repo/actions/runs/$run/jobs" '.jobs')
+if [ -n "$job" ]; then
+  picked=$(jq -c --arg n "$job" '[.[] | select(.name == $n)]' <<<"$jobs")
+  what="no job named '$job' in run $run"
+else
+  picked=$(jq -c '[.[] | select(.conclusion == "failure" or .conclusion == "timed_out")]' <<<"$jobs")
+  what="run $run has no failed job"
+fi
+[ "$(jq 'length' <<<"$picked")" != 0 ] || die 1 "$what"
+mkdir -p "$out"
+
+written=0
+declare -A used=()
+while IFS=$'\t' read -r id name; do
+  is_uint "$id" || { echo "$PROG: a job has no numeric id" >&2; continue; }
+  safe=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')
+  [ -n "$safe" ] || safe=job
+  file=$out/$run-$safe.log
+  [ -z "${used[$file]:-}" ] || file=$out/$run-$safe-$id.log
+  used[$file]=1
+  api GET "/repos/$repo/actions/jobs/$id/logs"
+  if [[ $API_CODE != 2* ]]; then
+    echo "$PROG: job '$name': HTTP $API_CODE: $(api_message)" >&2
+    continue
+  fi
+  printf '%s\n' "$API_BODY" >"$file"
+  written=$((written + 1))
+  echo "== $file =="
+  tail -n "$tail_n" "$file"
+done < <(jq -r '.[] | [.id, .name] | @tsv' <<<"$picked")
+[ "$written" -gt 0 ] || die 1 "no log could be read"

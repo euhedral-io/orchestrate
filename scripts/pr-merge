@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Merge a pull request on the forge (Gitea) with a merge commit, after refusing everything unsafe.
+#
+#   pr-merge OWNER/REPO PR --sha FULL_SHA --message-file FILE [--keep-branch]
+#            (--context C [--context C]... | --no-checks)
+#
+# FULL_SHA is the 40-hex head sha you reviewed. Each --context is the exact name of a commit status
+# that must be "success" now (one read, no waiting; same reading as pr-wait). --no-checks says that no
+# status is required; one of the two is mandatory. The merge commit gets the title
+# "Merge branch '<head>' into '<base>'" and the text of FILE as its message; the head branch is deleted
+# after the merge unless --keep-branch.
+# It refuses (exit 3, one line saying why, no merge call) in this order:
+#   1 the acting account is forge-admin;       2 the PR is not open, or is already merged;
+#   3 the PR is a draft (title starts with WIP: or [WIP], any case, or the draft field is true);
+#   4 the PR's labels cannot be read, or it has the label "final";
+#   5 the PR's head sha is not exactly FULL_SHA;
+#   6 FILE is missing or empty, or has an issue reference (#N, OWNER/REPO#N), an attribution line or a session link;
+#   7 a named context's newest status is not success (or has none).
+# A 405 whose message says to try again later is retried (5 times, 3 s apart); any other 405 (not open,
+# not allowed, checks not successful, ...) is printed and refused. After the merge the PR is re-read:
+# it must say merged; the merge commit sha is printed.
+#
+# Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
+# GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
+# must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
+# Test only: FORGE_TEST_MERGE_RETRIES (default 5) and FORGE_TEST_MERGE_DELAY (seconds, default 3).
+#
+# Exit codes: 0 merged (merge commit sha printed); 1 HTTP or network error, or the PR is not merged after
+#             a successful merge call; 2 usage error; 3 refused (nothing was merged).
+set -euo pipefail
+PROG="pr-merge"
+# shellcheck source=forge-lib.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/forge-lib.sh"
+
+sha="" msg_file="" keep=0 nochecks=0
+declare -a ctxs=() pos=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage_print "$0"; exit 0 ;;
+    --sha) need_val "$1" $#; sha=$2; shift 2 ;;
+    --message-file) need_val "$1" $#; msg_file=$2; shift 2 ;;
+    --context) need_val "$1" $#; ctxs+=("$2"); shift 2 ;;
+    --keep-branch) keep=1; shift ;;
+    --no-checks) nochecks=1; shift ;;
+    -*) die 2 "unknown argument: $1" ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+[ "${#pos[@]}" = 2 ] || die 2 "expected OWNER/REPO and the PR number (see --help)"
+repo=${pos[0]} pr=${pos[1]}
+is_repo "$repo" || die 2 "the repo must be OWNER/REPO"
+is_uint "$pr" || die 2 "the PR must be a number"
+[[ $sha =~ ^[0-9a-f]{40}$ ]] || die 2 "--sha must be the full 40-digit lower-case hex sha"
+[ -n "$msg_file" ] || die 2 "--message-file is required"
+if [ "${#ctxs[@]}" = 0 ] && [ "$nochecks" = 0 ]; then die 2 "give at least one --context, or --no-checks to say that no status is required"; fi
+if [ "${#ctxs[@]}" -gt 0 ] && [ "$nochecks" = 1 ]; then die 2 "--context and --no-checks exclude each other"; fi
+retries=${FORGE_TEST_MERGE_RETRIES:-5} delay=${FORGE_TEST_MERGE_DELAY:-3}
+is_uint "$retries" || die 2 "the test retry variables must be whole numbers"
+is_uint "$delay" || die 2 "the test retry variables must be whole numbers"
+
+refuse() { echo "$PROG: refused: $*; no merge request was sent" >&2; exit 3; }
+forge_init
+
+# 1 the acting account
+api_ok GET /user
+actor=$(jq -r '.login // ""' <<<"$API_BODY")
+[ -n "$actor" ] || die 1 "cannot tell which account is acting"
+[ "$actor" != forge-admin ] || refuse "the acting account is forge-admin"
+
+# 2-5 the pull request itself
+api_ok GET "/repos/$repo/pulls/$pr"
+pull=$API_BODY
+jq -e 'type == "object"' <<<"$pull" >/dev/null 2>&1 || die 1 "the reply is not a pull request"
+state=$(jq -r '.state // ""' <<<"$pull")
+merged=$(jq -r '.merged // false' <<<"$pull")
+[ "$merged" = false ] || refuse "the PR is already merged"
+[ "$state" = open ] || refuse "the PR is not open (state '$state')"
+title=$(jq -r '.title // ""' <<<"$pull")
+draft=$(jq -r '.draft // false' <<<"$pull")
+shopt -s nocasematch
+if [[ $title == "WIP:"* || $title == "[WIP]"* || $draft == true ]]; then refuse "the PR is a draft"; fi
+shopt -u nocasematch
+# labels, read twice (the PR and the issue's own list); any doubt refuses
+jq -e '(.labels | type) == "array"' <<<"$pull" >/dev/null || refuse "the PR's labels cannot be read"
+api GET "/repos/$repo/issues/$pr/labels"
+[[ $API_CODE == 2* ]] || refuse "the PR's labels cannot be read (HTTP $API_CODE)"
+jq -e 'type == "array"' <<<"$API_BODY" >/dev/null 2>&1 || refuse "the PR's labels cannot be read"
+if jq -e --argjson l "$API_BODY" '(.labels + $l) | any(.name == "final")' <<<"$pull" >/dev/null; then
+  refuse "the PR has the label 'final'"
+fi
+head=$(jq -r '.head.sha // ""' <<<"$pull")
+[ "$head" = "$sha" ] || refuse "the PR's head is ${head:0:12}, not the reviewed ${sha:0:12}"
+head_ref=$(jq -r '.head.ref // ""' <<<"$pull")
+base_ref=$(jq -r '.base.ref // ""' <<<"$pull")
+{ [ -n "$head_ref" ] && [ -n "$base_ref" ]; } || die 1 "the PR has no head or base branch name"
+
+# 6 the message
+[ -f "$msg_file" ] && [ -r "$msg_file" ] || refuse "the message file is missing"
+[ -n "$(tr -d '[:space:]' <"$msg_file")" ] || refuse "the message file is empty"
+grep -qE '#[0-9]+' "$msg_file" && refuse "the message has an issue reference"
+why=$(forbidden_text <"$msg_file")
+[ -z "$why" ] || refuse "the message: $why"
+
+# 7 the statuses
+if [ "${#ctxs[@]}" -gt 0 ]; then
+  statuses=$(get_all "/repos/$repo/commits/$head/statuses")
+  for c in "${ctxs[@]}"; do
+    st=$(ctx_state "$statuses" "$c")
+    [ "$st" = success ] || refuse "the status '$c' is ${st:-missing}, not success"
+  done
+fi
+
+del=true
+[ "$keep" = 0 ] || del=false
+payload=$(jq -n -c --arg t "Merge branch '$head_ref' into '$base_ref'" --rawfile m "$msg_file" --arg s "$sha" --argjson d "$del" \
+  '{Do: "merge", merge_title_field: $t, merge_message_field: $m, head_commit_id: $s, delete_branch_after_merge: $d}')
+attempt=0
+while :; do
+  api POST "/repos/$repo/pulls/$pr/merge" "$payload"
+  [[ $API_CODE == 405 ]] || break
+  msg=$(api_message)
+  if [[ $msg == *"try again later"* && $attempt -lt $retries ]]; then
+    attempt=$((attempt + 1))
+    sleep "$delay"
+    continue
+  fi
+  echo "$PROG: refused: HTTP 405: ${msg:-no message in the reply}" >&2
+  exit 3
+done
+[[ $API_CODE == 2* ]] || fail_http
+
+api_ok GET "/repos/$repo/pulls/$pr"
+[ "$(jq -r '.merged // false' <<<"$API_BODY")" = true ] || die 1 "the merge call succeeded but the PR does not say merged"
+mc=$(jq -r '.merge_commit_sha // ""' <<<"$API_BODY")
+[ -n "$mc" ] || die 1 "the PR is merged but has no merge commit sha"
+printf 'merged %s\n' "$mc"
