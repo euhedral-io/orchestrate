@@ -132,6 +132,25 @@ g_lib() {
   RC=0; env -u SHELLOPTS HOME="$W/home" FORGE_URL="ftp://x" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
   expect_rc 2; expect_in err "http://"
 
+  case_ "the base URL: userinfo, query, fragment and http:// to a host that is not this machine exit 2 with no request"
+  sc; start
+  local u
+  for u in "http://user:pw@127.0.0.1:$PORT" "http://user@127.0.0.1:$PORT" "https://user@127.0.0.1:$PORT" "http://127.0.0.1:$PORT?x=1" "http://127.0.0.1:$PORT/?x=1" "http://127.0.0.1:$PORT#f" \
+      "http://forge.example.invalid" "http://forge.example.invalid:$PORT" "http://127.0.0.1.example.invalid" "http://localhostx" "http://[::2]:1" "http://128.0.0.1" "http://127.0.0.300" "http://[::1]evil" "http://10.0.0.1:3000"; do
+    RC=0; env -u SHELLOPTS HOME="$W/home" PATH="$W/bin:$PATH" FORGE_URL="$u" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
+    expect_rc 2; expect_in err "forge URL"
+  done
+  expect_no_request; [ ! -s "$W/curl.args" ] && ok || bad "curl ran: $(head -c 200 "$W/curl.args")"
+  fin
+
+  case_ "the base URL: loopback names over http://, any host over https://, and a path prefix are accepted"
+  mkdir -p "$W/bin2"; printf '#!/bin/sh\nexit 7\n' >"$W/bin2/curl"; chmod +x "$W/bin2/curl"
+  for u in "http://localhost:1" "http://LocalHost:1" "http://127.0.0.2:1" "http://127.255.255.254" "http://[::1]:1" "http://127.0.0.1:1/sub" "http://127.0.0.1:1/sub/" "https://forge.example.invalid" "https://forge.example.invalid:8443/sub"; do
+    RC=0; env -u SHELLOPTS HOME="$W/home" PATH="$W/bin2:$PATH" FORGE_URL="$u" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
+    expect_rc 1; expect_in err "cannot talk to the forge"
+  done
+  : >"$W/log"; fin
+
   case_ "xtrace is refused (bash -x and SHELLOPTS) with valid arguments, before any request or token read"
   sc; start
   local -A xargs=([pr-open]="o/r --head feat --base main --title Add_thing_(#12) --body-file $W/body"

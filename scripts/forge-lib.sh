@@ -34,8 +34,20 @@ need_val() { [ "$2" -ge 2 ] || die 2 "$1 needs a value"; }
 is_repo() { [[ $1 =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; }
 is_uint() { [[ $1 =~ ^[0-9]+$ ]]; }
 
+# is_loopback_host AUTHORITY: host[:port] names this machine: localhost, 127.0.0.0/8 or [::1].
+is_loopback_host() {
+  local h=$1 o rest
+  if [[ $h == \[* ]]; then h=${h%%]*}]; else h=${h%%:*}; fi
+  rest=${1#"$h"}
+  [[ $rest =~ ^(:[0-9]*)?$ ]] || return 1
+  h=${h,,}
+  case $h in localhost|'[::1]') return 0 ;; esac
+  [[ $h =~ ^127\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  for o in "${BASH_REMATCH[@]:1}"; do [ $((10#$o)) -le 255 ] || return 1; done
+}
+
 forge_init() {
-  local base="" f mode key=GITEA_AGENTS_TOKEN tf
+  local base="" f mode key=GITEA_AGENTS_TOKEN tf scheme auth
   command -v jq >/dev/null || die 2 "jq not found"
   command -v curl >/dev/null || die 2 "curl not found"
   base=${FORGE_URL-}
@@ -46,7 +58,13 @@ forge_init() {
   base=$(printf '%s' "$base" | tr -d '[:space:]')
   base=${base%/}
   [ -n "$base" ] || die 2 "no forge URL: set FORGE_URL or put it on the first line of ~/.config/forge/url"
-  [[ $base =~ ^https?://[^/]+(/.*)?$ ]] || die 2 "the forge URL must start with http:// or https://"
+  [[ $base =~ ^(https?)://([^/]+)(/.*)?$ ]] || die 2 "the forge URL must start with http:// or https://"
+  scheme=${BASH_REMATCH[1]} auth=${BASH_REMATCH[2]}
+  case $base in *[?#]*) die 2 "the forge URL must not have a query or a fragment" ;; esac
+  case $auth in *@*) die 2 "the forge URL must not have a user name or password" ;; esac
+  if [ "$scheme" = http ]; then
+    is_loopback_host "$auth" || die 2 "an http:// forge URL must point to this machine (localhost, 127.0.0.0/8, [::1]); use https:// for any other host"
+  fi
   API=$base/api/v1
   tf=${FORGE_ENV_FILE:-$HOME/gitea/.env}
   [ -e "$tf" ] || die 2 "token file not found"
