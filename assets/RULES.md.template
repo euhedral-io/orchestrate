@@ -1,6 +1,6 @@
 # {{PROJECT}}: the project's own rules
 
-Only {{PROJECT}} facts go here. The rules every agent follows in every project (sub-agents, worktrees, waiting, commits, issues, the report) are in the orchestrate skill's `references/agent-rules.md`, and `make-agents.sh` puts them before this file in each agent type. Rerun `make-agents.sh` after every edit. Delete a section that does not apply; keep each one short: every agent turn re-reads it.
+Only {{PROJECT}} facts go here. The rules every agent follows in every project (sub-agents, worktrees, waiting, commits, issues, the report) are in the orchestrate skill's `references/agent-rules.md`, built into the shared `orch-*` agent types. This file is put at the end of every brief by `brief-rules.sh` (`new-task.sh` and `new-brief.sh` call it), so a brief rendered before an edit is stale: render a new one. Delete a section that does not apply; keep each one short: every agent turn re-reads it.
 
 **Project docs.** (where the layout, the commands and the conventions are documented; what to read before touching which part)
 

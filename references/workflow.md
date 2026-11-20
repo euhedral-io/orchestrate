@@ -7,7 +7,7 @@ The coordinator holds the whole picture (the user's rules, the plan, what is run
 User-visible first: crashes, hangs, leaks, wasted memory, wrong output, stutter, failed seeks/switches, settings that don't apply. Then structural blockers of the plan the user chose. Then the plan's steps. Micro-optimisations the user cannot perceive are not work; a gate that fails on noise is noise to fix, not a hunt to run.
 
 ## The brief
-Write it as the only context the agent has. Point at the project's RULES file for the invariants; keep the brief to the task: goal, facts (file:line, numbers), do, don't, tests, local checks, issues, report.
+Write it as the only context the agent has. The project's RULES.md ends every rendered brief (`new-task.sh` for an implementer, `new-brief.sh <review|run|design> <task>` for the others), and `brief-check.sh` refuses an `orch-*` launch without it; keep the brief to the task: goal, facts (file:line, numbers), do, don't, tests, local checks, issues, report.
 
 ## The review
 Give the diff range, the claims verbatim, the binding rules, and a numbered "look for" list aimed at where a change could hurt a user. HIGH/MED go back to the implementer as a follow-up; a small fix needs no re-review; LOW becomes an issue unless the same follow-up can take it.
@@ -19,13 +19,15 @@ Give the diff range, the claims verbatim, the binding rules, and a numbered "loo
 The rules are in the global CLAUDE.md ("Standing rules", "Tickets: Gitea issues") and in `coordinator-rules.md` ("Merging, PRs and issues").
 
 ## The rules files
-- `references/agent-rules.md` (this skill): what every agent does in every project: no sub-agents, own worktree, the arbiter, local checks vs the merge gate, waiting by notification, data, the repo, commits, issues, the report. Change it here and every project gets it at its next `make-agents.sh`.
-- `<coord>/RULES.md` (one per project, outside the repo): that project's facts only: docs to read, the heavy-command prefix and resources, the exact local checks, the merge gate and its noise, test data, repo rules, the user's architectural model, devices and servers.
+- `references/agent-rules.md` (this skill): what every agent does in every project: no sub-agents, own worktree, the arbiter, local checks vs the merge gate, waiting by notification, data, the repo, commits, issues, the report. Change it here and rerun `make-agent-types.sh`: every project gets it.
+- `<coord>/RULES.md` (one per project, outside the repo): that project's facts only, put at the end of every brief by `brief-rules.sh` (`new-task.sh` and `new-brief.sh`): docs to read, the heavy-command prefix and resources, the exact local checks, the merge gate and its noise, test data, repo rules, the user's architectural model, devices and servers.
 - `references/coordinator-rules.md` (this skill): the coordinator's standing rules with the reasons; SKILL.md lists them in one line each.
 - The global CLAUDE.md holds the user's hard rules for every session. Agent types load no CLAUDE.md (`omitClaudeMd: true`), so `agent-rules.md` repeats the parts agents need (PRs, issues, names, the token, scratch, the arbiter). Those copies follow the CLAUDE.md wording; change both together. A coordinator reads CLAUDE.md itself, so this skill's coordinator files point to it instead of repeating it.
 
 ## The env keys (`~/.config/orchestrate/<project>.env`)
-ORCH_PROJECT, ORCH_ISSUE_PROJECT (the Gitea repo of its issues, default euhedral/ORCH_PROJECT), ORCH_REPO, ORCH_INTEGRATION_BRANCH, ORCH_INTEGRATION_WORKTREE, ORCH_WORK, ORCH_COORD (default <work>/coord), ORCH_TARGETS (default <work>/targets), ORCH_SCRATCH (optional: the work-drive root that holds task scratch; end-task.sh deletes the cargo targets left there), ORCH_WORKTREES (default <repo>/.claude/worktrees), ORCH_BRANCH_PREFIX, ORCH_AGENT_SUFFIX, ORCH_CAP, ORCH_IMPL_MODEL, ORCH_REVIEW_MODEL, ORCH_LIGHT_MODEL, ORCH_DESIGN_MODEL and their *_EFFORT, ORCH_COMPACT_WINDOW, ORCH_CACHE_TTL, ORCH_AGENT_MCP, ORCH_HEAVY_PREFIX, ORCH_GATE, ORCH_LOCAL_CHECKS, ORCH_DEPLOY. `init.sh` fills the integration branch from the remote's default branch and guesses ORCH_GATE and ORCH_LOCAL_CHECKS from the build files (Cargo, Go, Gradle, npm, Python, make).
+ORCH_PROJECT, ORCH_ISSUE_PROJECT (the Gitea repo of its issues, default euhedral/ORCH_PROJECT), ORCH_REPO, ORCH_INTEGRATION_BRANCH, ORCH_INTEGRATION_WORKTREE, ORCH_WORK, ORCH_COORD (default <work>/coord), ORCH_TARGETS (default <work>/targets), ORCH_SCRATCH (optional: the work-drive root that holds task scratch; end-task.sh deletes the cargo targets left there), ORCH_WORKTREES (default <repo>/.claude/worktrees), ORCH_BRANCH_PREFIX, ORCH_AGENT_SUFFIX, ORCH_CAP, ORCH_HEAVY_PREFIX, ORCH_GATE, ORCH_LOCAL_CHECKS, ORCH_DEPLOY. `init.sh` fills the integration branch from the remote's default branch and guesses ORCH_GATE and ORCH_LOCAL_CHECKS from the build files (Cargo, Go, Gradle, npm, Python, make).
+
+The shared `orch-*` agent types are not per project: their models (`ORCH_IMPL_MODEL`, `ORCH_REVIEW_MODEL`, `ORCH_LIGHT_MODEL`, `ORCH_DESIGN_MODEL`), efforts (`*_EFFORT`), `ORCH_COMPACT_WINDOW`, `ORCH_CACHE_TTL` and `ORCH_AGENT_MCP` are read by `make-agent-types.sh` from its environment or from `~/.config/orchestrate/agents.env`, else from its defaults. A project env file need not set them (the retired `make-agents.sh` still reads them from there).
 
 ## A worked cycle (from a VR player project)
 1. `new-task.sh host-tier` → worktree, branch `arch/host-tier`, scratch, brief skeleton.

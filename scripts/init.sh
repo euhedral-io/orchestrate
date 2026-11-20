@@ -4,7 +4,8 @@
 #   1. ~/.config/orchestrate/<project>.env  - the per-machine config (never in the repo); the integration
 #      branch is the remote's default branch, the gate and local checks are guessed from the build files
 #   2. <work>/coord/RULES.md                - the project's own rules, a skeleton to fill with its facts
-#   3. ~/.claude/agents/<project>-*.md      - the agent types (make-agents.sh)
+#   (the four shared agent types ~/.claude/agents/orch-*.md are the same for every project: make-agent-types.sh
+#   writes them once; init.sh only checks that they exist)
 # Rerunning is safe: an existing config or RULES.md is kept as it is. Env overrides: ORCH_PROJECT (the
 # config name and, under euhedral/, the default issue project; default the repo's basename), ORCH_GATE, ORCH_LOCAL_CHECKS.
 set -euo pipefail
@@ -86,7 +87,9 @@ case $wts in "$root"/*)
   fi ;;
 esac
 
-"$here/make-agents.sh"
+if [ ! -e "${ORCH_AGENTS_DIR:-$HOME/.claude/agents}/orch-implementer.md" ]; then
+  echo "the shared agent types are missing: run $here/make-agent-types.sh once (the same four types serve every project)"
+fi
 echo "issue project: ${ORCH_ISSUE_PROJECT:-euhedral/$name}"
-echo "next: fill $rules with $name's facts and rerun make-agents.sh; check $cfg; then new-task.sh <task>"
+echo "next: fill $rules with $name's facts and then new-task.sh <task> (its brief ends with the rules block that brief-rules.sh renders from RULES.md)"; echo "(check $cfg too)"
 echo "(the first agent file in a new ~/.claude/agents may need a Claude Code restart before the types are listed)"

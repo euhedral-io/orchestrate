@@ -1,4 +1,4 @@
-{{PROJECT}}, worktree `{{WORKTREE}}`, branch `{{BRANCH}}` (on {{BASE}}). Agent name `{{AGENT}}`. Scratch: `{{SCRATCH}}`. Build target: `{{TARGET}}`. This brief is also at `{{BRIEF}}`: re-read it and your `NOTES.md` after a context compaction. (Launched as the `{{IMPL_TYPE}}` agent type, which carries the project's rules; as any other type, read `~/.claude/skills/orchestrate/references/agent-rules.md` and `{{RULES}}` first.)
+{{PROJECT}}, worktree `{{WORKTREE}}`, branch `{{BRANCH}}` (on {{BASE}}). Agent name `{{AGENT}}`. Scratch: `{{SCRATCH}}`. Build target: `{{TARGET}}`. This brief is also at `{{BRIEF}}`: re-read it (the project's rules are at its end) and your `NOTES.md` after a context compaction.
 
 ## Goal
 (one or two sentences: what the user would notice)
@@ -23,3 +23,5 @@ Issues <references> are claimed in your name by the coordinator.
 
 ## Report
 The head; what changed and what owns what now; the tests and which fail on the old code; the local checks and their results; which gate runs the change most needs at the merge; anything deferred, with the issue references.
+
+{{PROJECT_RULES}}
