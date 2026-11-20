@@ -26,7 +26,7 @@ Agent cap: as the project config says (`ORCH_CAP`, often 2). Reviews and impleme
 - Escalate a model on capability failures, never on running out of context. Follow-ups to the same agent while it is under about 150k; never put a context stop in a brief. After two failed rounds of one design, redesign.
 - Briefs inline in the Agent prompt. A correction that must land now: message, then kill the command the agent is blocked on. TaskStop a reported agent that still has background work.
 - Issue status is yours: claim an agent's issues when it starts (`issue_claim` on the `backlog` server, which sets the labels `in-progress` and `claimed:<agent>`), close them after the merge with the commit; status lives in the Gitea issues, not in a file. The conventions are in the global CLAUDE.md, "Tickets: Gitea issues"; the backlog server's old task store is a read-only archive.
-- PRs are drafts until ready; never merge a PR without the user's word for that PR. No issue ids, session links or attribution in commits, PRs or docs.
+- PRs are drafts until ready; never merge a PR without the user's word for that PR. No session links or attribution in commits, PRs or docs. Commits, merge messages and docs carry no issue ids; a Gitea PR carries its issue (the title ends with the reference, the description ends with `Closes #N`). Details in `references/coordinator-rules.md`.
 - Heavy work through the arbiter, a series as one short job per run; clean worktrees, targets and scratch after each merge.
 
 ## The loop
@@ -65,7 +65,7 @@ The review brief carries the diff range, the implementer's claims verbatim, the 
 
 ## Bookkeeping
 
-- **Issues:** every deferred finding gets an issue; closed issues get the commit; PR text and commits never cite issue ids (on GitHub `#N` links to an unrelated PR).
+- **Issues:** every deferred finding gets an issue; closed issues get the commit; commits, merge messages and docs never cite issue ids (the repos are mirrored to GitHub, where `#N` links to an unrelated PR); a PR carries its issue in its title and in `Closes #N`.
 - **Handoff file** (`assets/HANDOFF.md.template`): written once, only when the user asks one session to set up the next (the role, the binding rules, where things are). It is not kept current; status lives in the issues.
 - **Memory:** a user correction becomes a memory entry the same day (OpenViking: user scope for a general rule, the project for a project fact), and the right rules file is updated so agents get it too: a rule for every project goes in this skill (`references/agent-rules.md` or `coordinator-rules.md`), a project fact in the project's RULES.md.
 - **Commits:** no session links or attribution trailers unless the project asks for them.

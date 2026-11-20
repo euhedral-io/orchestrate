@@ -13,10 +13,10 @@ Write it as the only context the agent has. Point at the project's RULES file fo
 Give the diff range, the claims verbatim, the binding rules, and a numbered "look for" list aimed at where a change could hurt a user. Reviewers read code and confirm by a targeted test or a revert-check. They never rerun the implementer's gates, never touch the implementer's worktree, never push. HIGH/MED go back to the implementer as a follow-up; a small fix needs no re-review; LOW becomes an issue unless the same follow-up can take it.
 
 ## Merging and deploying
-`git merge --no-ff` into the integration branch with a message that says what changed for the user, not which branch. Run the full gate yourself (lint, the touched crates' tests, and the device, parity, load and leak runs the change calls for; no implementer has run them), send a failure back to the same implementer, push with retries, and deploy once per batch of merges or before a hardware run. Resolve doc conflicts yourself; code conflicts go back to the implementer.
+`git merge --no-ff` into the integration branch (a PR goes in through the `pr-merge` tool, with the title and message rule in `coordinator-rules.md`) with a message that says what changed for the user, not which branch. Run the full gate yourself (lint, the touched crates' tests, and the device, parity, load and leak runs the change calls for; no implementer has run them), send a failure back to the same implementer, push with retries, and deploy once per batch of merges or before a hardware run. Resolve doc conflicts yourself; code conflicts go back to the implementer.
 
 ## Bookkeeping
-- Issues: findings deferred as Gitea issues with file:line, scenario and fix; closed issues get the commit; never cite ids in commits or PRs.
+- Issues: findings deferred as Gitea issues with file:line, scenario and fix; closed issues get the commit; commits, merge messages and docs never cite issue ids; a PR carries its issue in its title and in `Closes #<n>`.
 - Status: in the Gitea issues (claims, comments on the issue in progress, closed or dropped with the commit). A handoff file is written once, when the user asks a session to set up its successor; it is not updated after that.
 - Memory: every user correction the same day; RULES.md updated so agents get it.
 - Measurements: the numbers go into the repo's docs; raw runs are deleted; no machine path in the repo.
