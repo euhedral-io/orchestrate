@@ -13,19 +13,20 @@
 # The whole set of names is checked before anything is written, so no file of a run overwrites another file
 # of the same run. --job NAME takes the job of that exact name whatever its conclusion. The last N lines
 # (default 60) of each log are printed under a line "== <path> ==".
-# DIR is created when it is missing. DIR itself, or a file to be written in it, that is a symbolic link
-# is refused (exit 1, the path is named, nothing is written): the script never writes through a link.
-# A regular file of an earlier run with the same name is overwritten.
+# DIR is created when it is missing. DIR is first written out in its plain form (a trailing "/", "/." and
+# "//" are dropped, "." and ".." are resolved by name only, links are not followed); DIR itself, or a file to
+# be written in it, that is a symbolic link is refused (exit 1, the path is named, nothing is written): the
+# script never writes through a link.
+# A regular file of an earlier run with the same name is overwritten. Each log is downloaded to
+# <file>.part and renamed when the download is complete, so a log is whole or not there; no .part file is
+# left behind.
+# A job whose log cannot be fetched (a network error or an HTTP error, the same for both) does not stop the
+# others: every job is tried, the logs that could be read are written and shown, and then the script exits 1
+# and names every job that failed.
 #
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
 # must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
-#
-# Exit codes: 0 at least one log was written; 1 the run has no failed job (or no job of that name), no
-#             run was found, an HTTP or network error, or a symbolic link where a file or DIR would go;
-#             2 usage error.
-# A job whose log cannot be read prints an error on stderr and is skipped; the exit code is still 0
-# when another log was written.
 set -euo pipefail
 PROG="job-log"
 # shellcheck source=forge-lib.sh
@@ -65,6 +66,7 @@ if [ -z "$run" ]; then
   runs=$(get_all "/repos/$repo/actions/runs?head_sha=$sha" '.workflow_runs')
   run=$(jq -r --arg s "$sha" '[.[] | select(.head_sha == $s)] | sort_by(.id) | last | (.id // "")' <<<"$runs")
   [ -n "$run" ] || die 1 "no workflow run found for $sha"
+  is_uint "$run" || die 1 "the forge gave a run id that is no number"
   echo "run $run is the newest run of $sha"
 else
   api_ok GET "/repos/$repo/actions/runs/$run"
@@ -78,7 +80,7 @@ else
   what="run $run has no failed job"
 fi
 [ "$(jq 'length' <<<"$picked")" != 0 ] || die 1 "$what"
-while [ "${#out}" -gt 1 ] && [ "${out%/}" != "$out" ]; do out=${out%/}; done   # "link/" is the link
+out=$(realpath -ms -- "$out")   # "link/", "link//" and "link/." are the link
 [ ! -L "$out" ] || die 1 "refusing to write through a symbolic link: $out"
 [ ! -e "$out" ] || [ -d "$out" ] || die 1 "$out exists and is not a directory"
 
@@ -113,16 +115,28 @@ done
 mkdir -p "$out"
 
 written=0
+declare -a failed=()
+part=""
+trap '[ -z "$part" ] || rm -f -- "$part"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 for i in "${!ids[@]}"; do
-  id=${ids[$i]} file=${files[$i]}
-  api GET "/repos/$repo/actions/jobs/$id/logs"
-  if [[ $API_CODE != 2* ]]; then
-    echo "$PROG: job '${jobnames[$i]}' ($id): HTTP $API_CODE: $(api_message)" >&2
+  id=${ids[$i]} file=${files[$i]} part="${files[$i]}.part"
+  rm -f -- "$part"
+  why=""
+  api_download "/repos/$repo/actions/jobs/$id/logs" "$part"
+  why=$(api_error_text)
+  if [ -n "$why" ]; then
+    rm -f -- "$part"; part=""
+    echo "$PROG: job '${jobnames[$i]}' ($id): $why" >&2
+    failed+=("'${jobnames[$i]}' ($id)")
     continue
   fi
-  printf '%s\n' "$API_BODY" >"$file"
+  mv -f -- "$part" "$file"; part=""
   written=$((written + 1))
   echo "== $file =="
   tail -n "$tail_n" "$file"
 done
-[ "$written" -gt 0 ] || die 1 "no log could be read"
+if [ "${#failed[@]}" -gt 0 ]; then
+  die 1 "the log of ${#failed[@]} job(s) could not be fetched: $(printf '%s, ' "${failed[@]}" | sed 's/, $//')$([ "$written" = 0 ] || echo "; $written other log(s) were written")"
+fi

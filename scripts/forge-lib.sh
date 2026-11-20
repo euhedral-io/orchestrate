@@ -11,25 +11,56 @@
 #   - runs curl with -q as its first argument (no ~/.curlrc, $CURL_HOME or XDG curlrc: a "-v" or "--trace"
 #     there would print the Authorization header) and with --noproxy '*' (the forge is local; a proxy from
 #     the environment must never see the token). This wrapper is the only place that calls curl;
+#   - removes any shell function the caller exported under the name of a command this file or the scripts run
+#     (curl, jq, sed, ...), and calls curl as "command curl";
 #   - api / api_ok / get_all: one call, one paged list. A failed call prints the HTTP status and the
-#     reply's message field (never headers) and exits 1.
+#     reply's message field (never headers) and exits 1. API_TOTAL is the reply's X-Total-Count header ("" when
+#     there is none);
+#   - get_statuses: every status of a commit, see there.
 case $- in *x*) echo "${PROG:-forge}: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
 case ${SHELLOPTS:-} in *xtrace*) echo "${PROG:-forge}: refusing to run with xtrace (SHELLOPTS): it would print the token" >&2; exit 2 ;; esac
 umask 077
+# Functions in the caller's environment (export -f) could shadow the commands used below and see the token.
+builtin unset -f -- curl jq sed grep tr head tail cat stat id sort uniq wc mv rm mkdir sleep dirname readlink realpath timeout \
+  command printf echo read test '[' 2>/dev/null || true
 
 # A variable that arrives in the caller's environment keeps its export attribute when the script assigns
 # it, and would then reach every child process. Drop the attribute from everything this file sets, before
 # the first assignment. The token has a script-private name, so a caller's TOKEN is never involved.
 set +a   # SHELLOPTS=allexport in the caller's environment would export every assignment below
-export -n PROG API_RC API_CODE API_BODY API _FORGE_TOKEN LIMIT MAX_PAGES
+export -n PROG API_RC API_CODE API_BODY API_TOTAL API _FORGE_TOKEN LIMIT MAX_PAGES STATUS_READS
 LIMIT=50        # Gitea caps a page at 50 by default; a lower server cap is safe because paging runs to an empty page
 MAX_PAGES=500
-API_RC=0 API_CODE="" API_BODY="" API="" _FORGE_TOKEN=""
+STATUS_READS=3   # reads of a commit's statuses before a count that does not add up is refused
+API_RC=0 API_CODE="" API_BODY="" API_TOTAL="" API="" _FORGE_TOKEN=""
 
 # die CODE MESSAGE...
 die() { local code=$1; shift; echo "$PROG: $*" >&2; exit "$code"; }
-# usage_exit FILE: print the header comment of FILE (from its second line up to "set -euo") and exit 0.
-usage_print() { sed -n '2,/^set -euo/p' "$1" | sed -e '$d' -e 's/^# \{0,1\}//'; }
+# usage_print FILE: print the header comment of FILE (from its second line up to "set -euo"), then the table of
+# exit codes, which is the same for the four scripts, and exit 0 is the caller's business.
+usage_print() {
+  sed -n '2,/^set -euo/p' "$1" | sed -e '$d' -e 's/^# \{0,1\}//'
+  cat <<'TABLE'
+
+Exit codes of pr-open, pr-wait, pr-merge and job-log:
+  code  script    meaning
+  0     all       success: pr-open opened the PR; pr-wait saw every named context success; pr-merge merged
+                  (the merge commit is printed); job-log wrote at least one log
+  1     pr-open   HTTP or network error; a --label that is missing or ambiguous (nothing was created)
+        pr-wait   a named context is not green; the PR is closed or merged; a status of a named context has
+                  no numeric id
+        pr-merge  HTTP or network error; the PR is not merged after a merge call answered 2xx; a merge request
+                  whose outcome this call cannot report as its own success (merged by someone else, merged
+                  after a failed answer, not merged at the last read, or may still complete)
+        job-log   HTTP or network error; no run, no failed job or no job of that name; a log that cannot be
+                  read or written; a symbolic link where a file or DIR would go
+  2     all       usage error, or a refused argument, title, body, token file or forge URL (nothing was sent)
+  3     pr-merge  refused: nothing was merged by this call
+        pr-wait   the PR's head no longer starts with PREFIX
+  4     pr-wait   timeout (the contexts still missing or pending are printed)
+  5     pr-wait   an HTTP or network error, or a reply that cannot be used, lasted until the timeout
+TABLE
+}
 # need_val OPTION ARGC: usage error when an option has no value.
 need_val() { [ "$2" -ge 2 ] || die 2 "$1 needs a value"; }
 is_repo() { [[ $1 =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; }
@@ -81,21 +112,36 @@ forge_init() {
 
 hdr() { printf 'Authorization: token %s\n' "$_FORGE_TOKEN"; }
 
-# api_raw METHOD PATH [JSON]: one call. Sets API_RC (curl's exit code), API_CODE and API_BODY; a network
-# failure does not exit (API_RC is not 0 and the other two are empty).
+# api_raw METHOD PATH [JSON]: one call. Sets API_RC (curl's exit code), API_CODE, API_TOTAL and API_BODY; a
+# network failure does not exit (API_RC is not 0 and the others are empty). API_TOTAL is read from the reply's
+# X-Total-Count header by curl itself (curl 7.84 or newer; an older curl leaves text that is no number, which
+# the callers that need the count refuse).
 api_raw() {
-  local out=""
-  API_RC=0 API_CODE="" API_BODY=""
+  local out="" rest
+  API_RC=0 API_CODE="" API_BODY="" API_TOTAL=""
   if [ $# -ge 3 ]; then
-    out=$(curl -q --noproxy '*' -sS --max-time 60 -X "$1" -H @<(hdr) -H 'Accept: application/json' -H 'Content-Type: application/json' \
-      --data-binary @- -w '\n%{http_code}' "$API$2" <<<"$3") || API_RC=$?
+    out=$(command curl -q --noproxy '*' -sS --max-time 60 -X "$1" -H @<(hdr) -H 'Accept: application/json' -H 'Content-Type: application/json' \
+      --data-binary @- -w '\n%header{x-total-count}\n%{http_code}' "$API$2" <<<"$3") || API_RC=$?
   else
-    out=$(curl -q --noproxy '*' -sS --max-time 60 -X "$1" -H @<(hdr) -H 'Accept: application/json' \
-      -w '\n%{http_code}' "$API$2" </dev/null) || API_RC=$?
+    out=$(command curl -q --noproxy '*' -sS --max-time 60 -X "$1" -H @<(hdr) -H 'Accept: application/json' \
+      -w '\n%header{x-total-count}\n%{http_code}' "$API$2" </dev/null) || API_RC=$?
   fi
   [ "$API_RC" = 0 ] || return 0
   API_CODE=${out##*$'\n'}
-  API_BODY=${out%$'\n'*}
+  rest=${out%$'\n'*}
+  API_TOTAL=$(printf '%s' "${rest##*$'\n'}" | tr -d '[:space:]')
+  API_BODY=${rest%$'\n'*}
+}
+# api_download PATH FILE: GET PATH and write the reply body to FILE (curl -o; no shell variable holds it, so size
+# and NUL bytes do not matter). Sets API_RC and API_CODE like api_raw. On anything but 2xx the body is not kept
+# in FILE's place: API_BODY holds its first 4 kB (for api_message) and FILE is removed.
+api_download() {
+  API_RC=0 API_CODE="" API_BODY="" API_TOTAL=""
+  API_CODE=$(command curl -q --noproxy '*' -sS --max-time 600 -H @<(hdr) -H 'Accept: */*' -o "$2" -w '%{http_code}' "$API$1" </dev/null) || API_RC=$?
+  if [ "$API_RC" != 0 ]; then API_CODE=""; rm -f -- "$2"; return 0; fi
+  if [[ $API_CODE != 2* ]]; then API_BODY=$(head -c 4096 -- "$2" 2>/dev/null || true); rm -f -- "$2"
+  elif [ ! -e "$2" ]; then : >"$2"   # curl writes no file for an empty body
+  fi
 }
 # api METHOD PATH [JSON]: like api_raw; a network failure or a reply without a status exits 1.
 api() {
@@ -128,6 +174,52 @@ get_all() {
   printf '%s\n' "$all"
 }
 
+# api_error_text: after api_raw, "" when the call succeeded (2xx), else what went wrong, in one line.
+api_error_text() {
+  local m
+  if [ "$API_RC" != 0 ]; then echo "cannot talk to the forge (curl exit $API_RC)"; return 0; fi
+  [[ $API_CODE =~ ^[0-9]{3}$ ]] || { echo "the forge sent no HTTP status"; return 0; }
+  [[ $API_CODE == 2* ]] && return 0
+  m=$(api_message)
+  echo "HTTP $API_CODE: ${m:-no message in the reply}"
+}
+
+# get_statuses OWNER/REPO SHA: every status of the commit as one JSON array in the variable STATUSES. The list
+# is requested with an explicit order (sort=leastindex) and its pages are read until an empty one; rows with the
+# same numeric id are kept once; the number of distinct rows is compared with the X-Total-Count header of the
+# first page. When they differ, or the header is missing or is no number, the whole list is read again, up to
+# STATUS_READS reads in all. Returns 0; or 1 with STATUS_ERR set when the count never adds up; or 2 with
+# STATUS_ERR set on an HTTP or network error or a reply that is no list. It never exits.
+# shellcheck disable=SC2034  # STATUSES and STATUS_ERR are read by the scripts that source this file
+STATUSES="" STATUS_ERR=""
+# shellcheck disable=SC2034
+get_statuses() {
+  local path="/repos/$1/commits/$2/statuses" nread=0 p all items n total distinct e
+  STATUSES="" STATUS_ERR=""
+  while [ "$nread" -lt "$STATUS_READS" ]; do
+    nread=$((nread + 1))
+    p=1 all='[]' total=""
+    while :; do
+      [ "$p" -le "$MAX_PAGES" ] || { STATUS_ERR="more than $MAX_PAGES pages of statuses"; return 2; }
+      api_raw GET "$path?sort=leastindex&page=$p&limit=$LIMIT"
+      e=$(api_error_text)
+      [ -z "$e" ] || { STATUS_ERR=$e; return 2; }
+      [ "$p" != 1 ] || total=$API_TOTAL
+      items=$(jq -c '.' <<<"$API_BODY" 2>/dev/null) || { STATUS_ERR="the statuses reply is not JSON"; return 2; }
+      jq -e 'type == "array"' <<<"$items" >/dev/null || { STATUS_ERR="the statuses reply is not a list"; return 2; }
+      n=$(jq 'length' <<<"$items")
+      [ "$n" != 0 ] || break
+      all=$(jq -c -s 'add' <<<"$all $items")
+      p=$((p + 1))
+    done
+    all=$(jq -c '([.[] | select((.id | type) == "number")] | unique_by(.id)) + [.[] | select((.id | type) != "number")]' <<<"$all")
+    distinct=$(jq 'length' <<<"$all")
+    if [[ $total =~ ^[0-9]+$ ]] && [ "$total" = "$distinct" ]; then STATUSES=$all; return 0; fi
+    STATUS_ERR="the statuses of ${2:0:12} do not add up: $distinct distinct rows read, X-Total-Count says ${total:-nothing}"
+  done
+  return 1
+}
+
 # ctx_state STATUSES CONTEXT: the state of the newest (highest numeric id) status of CONTEXT, "" when there
 # is none. Fails (and prints nothing) when a status of CONTEXT has no numeric id: the order of the list is
 # never a guess.
@@ -157,12 +249,15 @@ forbidden_text() {
 }
 
 # issue_ref_text: reads a text on stdin; prints what kind of issue or pull request reference it holds
-# (#N, OWNER/REPO#N, !N, or an issue or pull URL), "" when there is none.
+# (#N, OWNER/REPO#N, !N, OWNER/REPO!N, an issue or pull URL, a path ending in /merge_request(s)/N), "" when
+# there is none.
 issue_ref_text() {
   local t
   t=$(cat)
   if grep -qE '#[0-9]+' <<<"$t"; then echo "an issue reference (#N)"
   elif grep -qE '(^|[^[:alnum:]])![0-9]+' <<<"$t"; then echo "a merge request reference (!N)"
+  elif grep -qE '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+![0-9]+' <<<"$t"; then echo "a merge request reference (OWNER/REPO!N)"
   elif grep -qiE 'https?://[^[:space:]]*/(issues?|pulls?)/[0-9]+' <<<"$t"; then echo "an issue or pull request link"
+  elif grep -qiE '/merge_requests?/[0-9]+' <<<"$t"; then echo "a merge request link"
   fi
 }

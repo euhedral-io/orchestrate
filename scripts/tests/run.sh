@@ -115,7 +115,7 @@ run() {
   local name=$1; shift
   RC=0
   cenv FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="${ENV_OVERRIDE:-$W/env}" \
-    FORGE_TEST_MERGE_DELAY=0 "${EXTRA_ENV[@]}" timeout 15 "$SCRIPTS/$name" "$@" >"$W/out" 2>"$W/err" || RC=$?
+    FORGE_TEST_MERGE_DELAY=0 FORGE_TEST_REREAD_DELAY=0 FORGE_TEST_WAIT_PAUSE=0 "${EXTRA_ENV[@]}" timeout 15 "$SCRIPTS/$name" "$@" >"$W/out" 2>"$W/err" || RC=$?
 }
 EXTRA_ENV=(X_UNUSED=1)
 # scrub: the token must be in no output, no log, no argument list; the curl calls must use a header file
@@ -133,23 +133,24 @@ g_lib() {
   case_ "help of every script"
   for s in pr-open pr-wait pr-merge job-log; do
     RC=0; "$SCRIPTS/$s" --help >"$W/out" 2>"$W/err" || RC=$?
-    expect_rc 0; expect_in out "Exit codes"; expect_in out "$s"
+    expect_rc 0; expect_in out "Exit codes of pr-open, pr-wait, pr-merge and job-log:"; expect_in out "$s"
+    expect_in out "5     pr-wait   an HTTP or network error"
   done
 
   case_ "no URL anywhere exits 2"
-  RC=0; cenv FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
+  RC=0; cenv FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1 >"$W/out" 2>"$W/err" || RC=$?
   expect_rc 2; expect_in err "no forge URL"
 
   case_ "URL from ~/.config/forge/url (first line only)"
   sc; start
   mkdir -p "$W/home/.config/forge"
   printf 'http://127.0.0.1:%s/\nhttp://elsewhere.invalid\n' "$PORT" >"$W/home/.config/forge/url"
-  RC=0; cenv FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
+  RC=0; cenv FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 1 >"$W/out" 2>"$W/err" || RC=$?
   expect_rc 0; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 1
   rm -rf "$W/home/.config"; fin
 
   case_ "FORGE_URL beats the file; bad scheme exits 2"
-  RC=0; cenv FORGE_URL="ftp://x" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
+  RC=0; cenv FORGE_URL="ftp://x" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1 >"$W/out" 2>"$W/err" || RC=$?
   expect_rc 2; expect_in err "http://"
 
   case_ "the base URL: userinfo, query, fragment and http:// to a host that is not this machine exit 2 with no request"
@@ -157,7 +158,7 @@ g_lib() {
   local u
   for u in "http://user:pw@127.0.0.1:$PORT" "http://user@127.0.0.1:$PORT" "https://user@127.0.0.1:$PORT" "http://127.0.0.1:$PORT?x=1" "http://127.0.0.1:$PORT/?x=1" "http://127.0.0.1:$PORT#f" \
       "http://forge.example.invalid" "http://forge.example.invalid:$PORT" "http://127.0.0.1.example.invalid" "http://localhostx" "http://[::2]:1" "http://128.0.0.1" "http://127.0.0.300" "http://[::1]evil" "http://10.0.0.1:3000"; do
-    RC=0; cenv FORGE_URL="$u" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
+    RC=0; cenv FORGE_URL="$u" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1 >"$W/out" 2>"$W/err" || RC=$?
     expect_rc 2; expect_in err "forge URL"
   done
   expect_no_request; [ ! -s "$W/curl.args" ] && ok || bad "curl ran: $(head -c 200 "$W/curl.args")"
@@ -166,15 +167,15 @@ g_lib() {
   case_ "the base URL: loopback names over http://, any host over https://, and a path prefix are accepted"
   mkdir -p "$W/bin2"; printf '#!/bin/sh\nexit 7\n' >"$W/bin2/curl"; chmod +x "$W/bin2/curl"
   for u in "http://localhost:1" "http://LocalHost:1" "http://127.0.0.2:1" "http://127.255.255.254" "http://[::1]:1" "http://127.0.0.1:1/sub" "http://127.0.0.1:1/sub/" "https://forge.example.invalid" "https://forge.example.invalid:8443/sub"; do
-    RC=0; cenv PATH="$W/bin2:$PATH0" FORGE_URL="$u" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0 >"$W/out" 2>"$W/err" || RC=$?
-    expect_rc 1; expect_in err "cannot talk to the forge"
+    RC=0; cenv PATH="$W/bin2:$PATH0" FORGE_URL="$u" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1 >"$W/out" 2>"$W/err" || RC=$?
+    expect_rc 5; expect_in err "cannot talk to the forge"
   done
   : >"$W/log"; fin
 
   case_ "xtrace is refused (bash -x and SHELLOPTS) with valid arguments, before any request or token read"
   sc; start
   local -A xargs=([pr-open]="o/r --head feat --base main --title Add_thing_(#12) --body-file $W/body"
-    [pr-wait]="o/r 7 --sha ${SHA:0:7} --context x" [pr-merge]="o/r 7 --sha $SHA --message-file $W/msg --no-checks"
+    [pr-wait]="o/r 7 --sha ${SHA:0:7} --context x" [pr-merge]="o/r 7 --sha $SHA --base main --message-file $W/msg --no-checks"
     [job-log]="o/r 5 --out $W/xt-out")
   for s in pr-open pr-wait pr-merge job-log; do
     read -ra xa <<<"${xargs[$s]}"
@@ -190,24 +191,24 @@ g_lib() {
   sc; start
   for m in 644 660 640 604 700; do
     cp "$W/env" "$W/env.$m"; chmod "$m" "$W/env.$m"
-    ENV_OVERRIDE="$W/env.$m" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0
+    ENV_OVERRIDE="$W/env.$m" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1
     expect_rc 2; expect_in err "mode 0600 or 0400"; expect_not_in err "$FTOK"
   done
   cp "$W/env" "$W/env.400"; chmod 400 "$W/env.400"
-  ENV_OVERRIDE="$W/env.400" run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 0; expect_rc 0
-  ENV_OVERRIDE="$W/nonexistent" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 2; expect_in err "not found"
+  ENV_OVERRIDE="$W/env.400" run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 1; expect_rc 0
+  ENV_OVERRIDE="$W/nonexistent" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1; expect_rc 2; expect_in err "not found"
   ln -sf "$W/env" "$W/env.link"
-  ENV_OVERRIDE="$W/env.link" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 2; expect_in err "regular file"
+  ENV_OVERRIDE="$W/env.link" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1; expect_rc 2; expect_in err "regular file"
   mkdir -p "$W/envdir"; chmod 700 "$W/envdir"
-  ENV_OVERRIDE="$W/envdir" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 2
+  ENV_OVERRIDE="$W/envdir" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1; expect_rc 2
   printf 'OTHER=1\n' >"$W/env.nokey"; chmod 600 "$W/env.nokey"
-  ENV_OVERRIDE="$W/env.nokey" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 2; expect_in err "no token"
+  ENV_OVERRIDE="$W/env.nokey" run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1; expect_rc 2; expect_in err "no token"
   ENV_OVERRIDE="" ; unset ENV_OVERRIDE
   fin
 
   case_ "the token travels in a header file descriptor, never in argv, logs or output"
   sc; start
-  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX"
+  run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --context "$CTX"
   expect_rc 0
   expect_in curl.args '@/dev/fd/'
   expect_not_in curl.args "Authorization"
@@ -218,7 +219,7 @@ g_lib() {
   sc; start
   : >"$W/envlog"
   EXTRA_ENV=(TOKEN=preexisting _FORGE_TOKEN=preexisting API=preexisting API_CODE=x API_BODY=y LIMIT=7)
-  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX"; expect_rc 0
+  run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --context "$CTX"; expect_rc 0
   EXTRA_ENV=(X_UNUSED=1)
   expect_in child.env "TOKEN=preexisting"; expect_in child.env "PATH="
   expect_not_in child.env "$FTOK"
@@ -232,7 +233,7 @@ g_lib() {
   sc; start
   : >"$W/envlog"
   EXTRA_ENV=(SHELLOPTS=allexport)
-  RC=0; cenv SHELLOPTS=allexport FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-merge" o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX" >"$W/out" 2>"$W/err" || RC=$?
+  RC=0; cenv SHELLOPTS=allexport FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-merge" o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --context "$CTX" >"$W/out" 2>"$W/err" || RC=$?
   EXTRA_ENV=(X_UNUSED=1)
   expect_rc 0; expect_in child.env "PATH="; expect_not_in child.env "$FTOK"
   rm -f "$W/envlog"; fin
@@ -241,13 +242,13 @@ g_lib() {
   sc; start
   mkdir -p "$W/chome" "$W/xdg"
   printf -- '-v\n' >"$W/home/.curlrc"; printf -- '-v\n' >"$W/chome/.curlrc"; printf -- '-v\n' >"$W/xdg/curlrc"
-  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX"; expect_rc 0
+  run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --context "$CTX"; expect_rc 0
   expect_not_in err "Authorization"; expect_not_in err "> GET"
   stop; sc; start
-  EXTRA_ENV=(CURL_HOME="$W/chome"); run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --no-checks --keep-branch; expect_rc 0
+  EXTRA_ENV=(CURL_HOME="$W/chome"); run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --no-checks --keep-branch; expect_rc 0
   expect_not_in err "Authorization"; expect_not_in err "> GET"
   stop; sc; start
-  EXTRA_ENV=(XDG_CONFIG_HOME="$W/xdg" CURL_HOME="$W/chome"); run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0; expect_rc 4
+  EXTRA_ENV=(XDG_CONFIG_HOME="$W/xdg" CURL_HOME="$W/chome"); run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1; expect_rc 4
   EXTRA_ENV=(X_UNUSED=1)
   expect_not_in err "Authorization"; expect_not_in err "> GET"
   [ "$(grep -c '^ARGV: -q --noproxy \\\* ' "$W/curl.args")" = "$(grep -c '^ARGV:' "$W/curl.args")" ] && ok || bad "a curl call does not start with -q --noproxy '*': $(head -c 300 "$W/curl.args")"
@@ -256,7 +257,7 @@ g_lib() {
   case_ "no proxy from the environment ever sees a request"
   sc; start; start2
   EXTRA_ENV=(http_proxy="http://127.0.0.1:$PORT2" https_proxy="http://127.0.0.1:$PORT2" HTTPS_PROXY="http://127.0.0.1:$PORT2" ALL_PROXY="http://127.0.0.1:$PORT2" all_proxy="http://127.0.0.1:$PORT2" HTTP_PROXY="http://127.0.0.1:$PORT2")
-  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX"; expect_rc 0
+  run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --context "$CTX"; expect_rc 0
   EXTRA_ENV=(X_UNUSED=1)
   [ ! -s "$W/log2" ] && ok || bad "the proxy got: $(head -c 200 "$W/log2")"
   [ -s "$W/log" ] && ok || bad "the forge got no request"
@@ -265,21 +266,24 @@ g_lib() {
   case_ "a wrong token: HTTP status and message, exit 1, no token printed"
   sc; start
   printf 'GITEA_AGENTS_TOKEN=%s\n' "wrong-$FTOK" >"$W/env.wrong"; chmod 600 "$W/env.wrong"
-  ENV_OVERRIDE="$W/env.wrong" run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 0
-  expect_rc 1; expect_in err "HTTP 401: bad token"; expect_not_in err "wrong-"; expect_in log "auth=bad"
+  ENV_OVERRIDE="$W/env.wrong" run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 1
+  expect_rc 5; expect_in err "HTTP 401: bad token"; expect_not_in err "wrong-"; expect_in log "auth=bad"
   expect_not_in err "Authorization"; unset ENV_OVERRIDE
   stop
 
   case_ "an HTTP error prints status and message only"
   sc '.fail=[{match:"GET /user",code:500,message:"boom inside"}]'; start
-  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --no-checks
+  run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --no-checks
   expect_rc 1; expect_in err "HTTP 500: boom inside"; expect_count '/merge' 0
   fin
 
-  case_ "connection refused exits 1"
+  case_ "connection refused: pr-wait exit 5 (an error is no verdict), the others exit 1"
   sc; start; stop
-  run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 0
-  expect_rc 1; expect_in err "cannot talk to the forge"
+  run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1
+  expect_rc 5; expect_in err "cannot talk to the forge"
+  run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --no-checks; expect_rc 1; expect_in err "cannot talk to the forge"
+  run pr-open o/r --head feat --base main --title "Add thing (#12)" --body-file "$W/body"; expect_rc 1; expect_in err "cannot talk to the forge"
+  run job-log o/r 5 --out "$W/logs"; expect_rc 1; expect_in err "cannot talk to the forge"
 
   case_ "bad repo and unknown option exit 2"
   sc; start
@@ -392,6 +396,23 @@ g_open() {
   done
   fin
 
+  case_ "pr-open --promotion: a closing keyword before !N, OWNER/REPO!N or a merge request link is refused, in the body and in the title"
+  sc; start
+  for b in "Closes !12" "fixes o/r!12" "Resolves !3." "closes https://forge.test/o/r/-/merge_requests/5" "Fixed: euhedral/RustEE!53"; do
+    printf 'Promote.\n\n%s\n' "$b" >"$W/b4"
+    run pr-open o/r --head feat --base main --title "Promote the branch" --body-file "$W/b4" --promotion; expect_rc 2; expect_in err "closing keyword"; expect_in err "body"
+    printf 'Promote.\n' >"$W/b4"
+    run pr-open o/r --head feat --base main --title "$b" --body-file "$W/b4" --promotion; expect_rc 2; expect_in err "closing keyword"; expect_in err "title"
+  done
+  for b in "Fixes #3 later" "Closes o/r#4" "resolved: #5"; do
+    run pr-open o/r --head feat --base main --title "$b" --body-file "$W/b4" --promotion; expect_rc 2; expect_in err "title"
+  done
+  expect_no_request
+  for b in "Promote !12" "Promote the prefix !3 and o/r!4" "The fixture !5"; do
+    run pr-open o/r --head feat --base main --title "$b" --body-file "$W/b4" --promotion; expect_rc 0
+  done
+  fin
+
   case_ "pr-open refuses a title that already has a WIP mark"
   sc; start
   run pr-open o/r --head feat --base main --title "WIP: $title" --body-file "$W/body"; expect_rc 2
@@ -433,105 +454,163 @@ g_wait() {
   local s7=${SHA:0:7} A='ci / ci-ok (pull_request)' B='lint (pull_request)'
   case_ "pr-wait: all named contexts success exits 0 (spaces and parentheses compared exactly)"
   sc '.statuses=[{id:1,context:"ci / ci-ok (pull_request)",status:"success"},{id:2,context:"lint (pull_request)",status:"success"}]'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --context "$B" --interval 0; expect_rc 0
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --context "$B" --interval 1; expect_rc 0
   expect_count '^GET /api/v1/repos/o/r/commits/'"$SHA"'/statuses' 2   # page 1 with items, page 2 empty
   fin
 
   case_ "pr-wait: a context that has no status yet is never green (timeout exits 4 and names it)"
   sc; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --context "$B" --interval 0 --timeout 0
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --context "$B" --interval 1 --timeout 0
   expect_rc 4; expect_in err "$B"; expect_in err "no status yet"; expect_not_in err "$A ("
   fin
 
   case_ "pr-wait: pending keeps waiting, then times out"
   sc '.statuses=[{id:1,context:"ci / ci-ok (pull_request)",status:"pending"}]'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 4; expect_in err "pending"
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 4; expect_in err "pending"
   fin
 
   case_ "pr-wait: becomes green over polls (none, pending, success)"
   sc '.statuses_seq=[[],[{id:1,context:"ci / ci-ok (pull_request)",status:"pending"}],[{id:1,context:"ci / ci-ok (pull_request)",status:"pending"},{id:2,context:"ci / ci-ok (pull_request)",status:"success"}]]'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 150; expect_rc 0
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 150; expect_rc 0
   expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 3
   fin
 
   case_ "pr-wait: the newest status wins, whatever the order of the list"
   sc '.statuses=[{id:1,context:"ci / ci-ok (pull_request)",status:"failure"},{id:2,context:"ci / ci-ok (pull_request)",status:"success"}]'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 0; stop
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0; stop
   sc '.statuses=[{id:2,context:"ci / ci-ok (pull_request)",status:"success"},{id:1,context:"ci / ci-ok (pull_request)",status:"failure"}]'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 0; stop
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0; stop
   sc '.statuses=[{id:1,context:"ci / ci-ok (pull_request)",status:"success"},{id:2,context:"ci / ci-ok (pull_request)",status:"failure"}]'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 1; expect_in err "failure"; stop
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 1; expect_in err "failure"; stop
   sc '.statuses=[{id:2,context:"ci / ci-ok (pull_request)",status:"failure"},{id:1,context:"ci / ci-ok (pull_request)",status:"success"}]'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 1
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 1
   fin
 
   case_ "pr-wait: failure, error and a skipped status are not green, even while another context is pending"
   local st
   for st in failure error skipped weird; do
     sc ".statuses=[{id:1,context:\"$A\",status:\"$st\"}]"; start
-    run pr-wait o/r 7 --sha "$s7" --context "$A" --context "$B" --interval 0 --timeout 150
+    run pr-wait o/r 7 --sha "$s7" --context "$A" --context "$B" --interval 1 --timeout 150
     expect_rc 1; expect_in err "'$A' is $st"; stop
   done
   fin
 
   case_ "pr-wait: a similar context name does not count"
   sc '.statuses=[{id:1,context:"ci / ci-ok (push)",status:"success"}]'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 4
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 4
   fin
 
   case_ "pr-wait: head moved at the first read exits 3"
   sc; start
-  run pr-wait o/r 7 --sha "bbbbbbb" --context "$A" --interval 0; expect_rc 3; expect_in err "head moved"
+  run pr-wait o/r 7 --sha "bbbbbbb" --context "$A" --interval 1; expect_rc 3; expect_in err "head moved"
   expect_count '/statuses' 0
   fin
 
   case_ "pr-wait: head moving between polls exits 3"
   sc ".prs[\"7\"].head_seq=[\"$SHA\",\"$SHA\",\"$SHA2\"] | .statuses=[]"; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 150; expect_rc 3; expect_in err "head moved"
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 150; expect_rc 3; expect_in err "head moved"
   fin
 
   case_ "pr-wait: statuses are read from the head commit, all pages"
   sc ".cap=2 | .statuses=[{id:1,context:\"x1\",status:\"success\"},{id:2,context:\"x2\",status:\"success\"},{id:3,context:\"x3\",status:\"success\"},{id:4,context:\"x4\",status:\"success\"},{id:5,context:\"$A\",status:\"success\"}]"; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 0
-  expect_count "statuses\\?page=3" 1
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0
+  expect_count "statuses\\?sort=leastindex&page=3" 1
   fin
 
   case_ "pr-wait reads the statuses of the full head sha, not of the prefix or the branch name"
   sc ".statuses_by_sha={\"$SHA\":[{id:1,context:\"$A\",status:\"success\"}],feat:[{id:1,context:\"$A\",status:\"failure\"}],\"$s7\":[]}"; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 0
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0
   expect_count '^GET /api/v1/repos/o/r/commits/'"$SHA"'/statuses' 2
   expect_count '/commits/(feat|main|'"$s7"')/' 0
   fin
 
   case_ "the stub refuses statuses of a ref it does not know (the pins above rest on it)"
   sc; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 0
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0
   RC=0; cenv "$REAL_CURL" -q --noproxy '*' -s -o /dev/null -w '%{http_code}' -H @<(printf 'Authorization: token %s\n' "$FTOK") "http://127.0.0.1:$PORT/api/v1/repos/o/r/commits/feat/statuses" >"$W/out" || RC=$?
   expect_in out 404
   fin
 
   case_ "pr-wait: a closed or merged PR exits 1 at once and does not wait"
   sc '.prs["7"].state="closed"'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 100000; expect_rc 1; expect_in err "not open"; expect_in err "closed"
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 100000; expect_rc 1; expect_in err "not open"; expect_in err "closed"
   expect_count '/statuses' 0; stop
   sc '.prs["7"].state="closed" | .prs["7"].merged=true'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 100000; expect_rc 1; expect_in err "already merged"
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 100000; expect_rc 1; expect_in err "already merged"
   expect_count '/statuses' 0; stop
   sc '.prs["7"].state="weird"'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 100000; expect_rc 1; expect_in err "not open"
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 100000; expect_rc 1; expect_in err "not open"
   stop
   sc '.prs["7"].head_seq=["'"$SHA"'","'"$SHA"'"] | .statuses=[]'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 4
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 4
   fin
 
   case_ "pr-wait: a status without a numeric id is an error (exit 1), never a guess from the list order"
   local bad
   for bad in '{context:"'"$A"'",status:"success"}' '{id:"9",context:"'"$A"'",status:"success"}' '{id:null,context:"'"$A"'",status:"success"}'; do
     sc ".statuses=[{id:2,context:\"$A\",status:\"failure\"},$bad]"; start
-    run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 1; expect_in err "no numeric id"; stop
+    run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 1; expect_in err "no numeric id"; stop
   done
   sc ".statuses=[{context:\"other\",status:\"failure\"},{id:1,context:\"$A\",status:\"success\"}]"; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0 --timeout 0; expect_rc 0
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0
+  fin
+
+  case_ "pr-wait: --interval below 1 is refused"
+  sc; start
+  for st in 0 00 -1 abc 1.5 ""; do run pr-wait o/r 7 --sha "$s7" --context x --interval "$st"; expect_rc 2; expect_in err "--interval"; done
+  expect_no_request; fin
+
+  case_ "pr-wait: an HTTP error or a network error is retried (not a verdict) and ends with exit 5 only at the timeout"
+  sc '.fail=[{match:"GET /repos/o/r/pulls/7$",code:500,message:"restarting",count:2}]'; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 150; expect_rc 0
+  expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 3; stop
+  sc '.fail=[{match:"GET /repos/o/r/commits/",code:502,message:"bad gateway",count:2}]'; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 150; expect_rc 0
+  expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 3; stop
+  sc '.fail=[{match:"GET /repos/o/r/pulls/7$",code:503,message:"down"}]'; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 5; expect_in err "HTTP 503: down"; expect_in err "timeout after 0s"; stop
+  mkdir -p "$W/bin5"
+  printf '#!/usr/bin/env bash\nn=$(cat "%s/cnt" 2>/dev/null || echo 0); echo $((n + 1)) >"%s/cnt"\n[ "$n" -ge 2 ] || exit 7\nexec "%s" "$@"\n' "$W" "$W" "$REAL_CURL" >"$W/bin5/curl"; chmod +x "$W/bin5/curl"
+  rm -f "$W/cnt"; sc; start
+  EXTRA_ENV=(PATH="$W/bin5:$PATH0"); run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 150; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 0; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 1
+  fin
+
+  case_ "pr-wait: a red context is exit 1 and an error is exit 5: the codes differ"
+  sc '.statuses=[{id:1,context:"ci / ci-ok (pull_request)",status:"failure"}]'; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 1; stop
+  sc '.fail=[{match:"GET /repos/o/r/pulls/7$",code:500,message:"x"}]'; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 5
+  fin
+
+  case_ "pr-wait: statuses are requested in an explicit order, a repeated row counts once, a skipped row or a missing header is read again and then an error"
+  sc ".status_reads=[{pages:[[{id:1,context:\"$A\",status:\"pending\"},{id:2,context:\"$A\",status:\"success\"}],[{id:2,context:\"$A\",status:\"success\"},{id:3,context:\"$B\",status:\"success\"}]]}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --context "$B" --interval 1 --timeout 0; expect_rc 0
+  expect_count '/statuses\?sort=leastindex&page=1&limit=50 ' 1; expect_count '/statuses\?(page|limit)' 0; stop
+  sc ".status_reads=[{pages:[[{id:1,context:\"$A\",status:\"pending\"}]],total:2},{pages:[[{id:1,context:\"$A\",status:\"pending\"},{id:2,context:\"$A\",status:\"success\"}]],total:2}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0; expect_count '/statuses\?sort=leastindex&page=1&' 2; stop
+  sc ".status_reads=[{pages:[[{id:1,context:\"$A\",status:\"success\"}]],total:2}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 5; expect_in err "do not add up: 1 distinct rows read, X-Total-Count says 2"; expect_count '/statuses\?sort=leastindex&page=1&' 3; stop
+  sc ".status_reads=[{pages:[[{id:1,context:\"$A\",status:\"success\"}]],total:null}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 5; expect_in err "X-Total-Count says nothing"; expect_count '/statuses\?sort=leastindex&page=1&' 3; stop
+  sc ".status_reads=[{pages:[[{id:1,context:\"$A\",status:\"success\"}]],total:null},{pages:[[{id:1,context:\"$A\",status:\"success\"}]]}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0
+  fin
+
+  case_ "pr-wait: the newest status is the highest id even when it comes on an earlier page or ties on time"
+  sc ".status_reads=[{pages:[[{id:9,context:\"$A\",status:\"failure\"}],[{id:3,context:\"$A\",status:\"success\"}]]}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 1; expect_in err "failure"; stop
+  sc ".status_reads=[{pages:[[{id:3,context:\"$A\",status:\"failure\"}],[{id:9,context:\"$A\",status:\"success\"}]]},{pages:[[{id:9,context:\"$A\",status:\"success\"},{id:3,context:\"$A\",status:\"failure\"}]]}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0
+  fin
+
+  case_ "pr-wait: a context whose name starts with the named one does not stand in for it"
+  sc '.statuses=[{id:1,context:"ci",status:"failure"},{id:2,context:"ci-extra",status:"success"}]'; start
+  run pr-wait o/r 7 --sha "$s7" --context ci --interval 1 --timeout 0; expect_rc 1; expect_in err "'ci' is failure"; stop
+  sc '.statuses=[{id:1,context:"ci",status:"success"},{id:2,context:"ci-extra",status:"failure"}]'; start
+  run pr-wait o/r 7 --sha "$s7" --context ci --interval 1 --timeout 0; expect_rc 0; stop
+  sc '.statuses=[{id:5,context:"ci-extra",status:"success"}]'; start
+  run pr-wait o/r 7 --sha "$s7" --context ci --interval 1 --timeout 0; expect_rc 4; expect_in err "no status yet"
   fin
 
   case_ "pr-wait: usage errors exit 2 with no request"
@@ -544,14 +623,14 @@ g_wait() {
   run pr-wait o/r 7 --sha "$s7" --context x --interval -1; expect_rc 2
   expect_no_request; fin
 
-  case_ "pr-wait: an API error exits 1"
+  case_ "pr-wait: an API error is retried until the timeout and then exits 5, not 1"
   sc '.fail=[{match:"GET /repos/o/r/pulls/7",code:404,message:"pull request does not exist"}]'; start
-  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 0; expect_rc 1; expect_in err "HTTP 404: pull request does not exist"
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 5; expect_in err "HTTP 404: pull request does not exist"; expect_in err "timeout after 0s"
   fin
 }
 
 # ---------------------------------------------------------------- merge
-M() { run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" "$@"; }
+M() { run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/msg" "$@"; }
 g_merge() {
   local b why
   case_ "pr-merge merges: request body, output, token hygiene"
@@ -655,12 +734,12 @@ g_merge() {
 
   case_ "refusal 6: the message file"
   sc; start
-  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/missing" --context "$CTX"; expect_rc 3; expect_in err "missing"; expect_no_merge
-  : >"$W/m"; run pr-merge o/r 7 --sha "$SHA" --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "empty"; expect_no_merge
-  printf ' \n\n' >"$W/m"; run pr-merge o/r 7 --sha "$SHA" --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "empty"
+  run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/missing" --context "$CTX"; expect_rc 3; expect_in err "missing"; expect_no_merge
+  : >"$W/m"; run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "empty"; expect_no_merge
+  printf ' \n\n' >"$W/m"; run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "empty"
   for why in "fixes #12" "o/r#3 done" "Co-Authored-By: A <a@b.c>" "co-authored-by: a" "Generated with Claude Code" "see claude.ai/code/session_x"; do
     printf 'ok title\n\n%s\n' "$why" >"$W/m"
-    run pr-merge o/r 7 --sha "$SHA" --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "the message"
+    run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "the message"
   done
   expect_count '^POST .*/merge ' 0
   fin
@@ -689,8 +768,8 @@ g_merge() {
   case_ "usage: neither --context nor --no-checks, or both, exits 2 with no request"
   sc; start
   M; expect_rc 2; M --context x --no-checks; expect_rc 2
-  run pr-merge o/r 7 --sha "${SHA:0:7}" --message-file "$W/msg" --no-checks; expect_rc 2
-  run pr-merge o/r 7 --sha "$SHA" --no-checks; expect_rc 2
+  run pr-merge o/r 7 --sha "${SHA:0:7}" --base main --message-file "$W/msg" --no-checks; expect_rc 2
+  run pr-merge o/r 7 --sha "$SHA" --base main --no-checks; expect_rc 2
   expect_no_request; fin
 
   case_ "refusals are checked in the stated order"
@@ -701,9 +780,9 @@ g_merge() {
   sc ".prs[\"7\"].labels=[{name:\"final\"}] | .prs[\"7\"].head_sha=\"$SHA2\""; start
   M --context "$CTX"; expect_rc 3; expect_in err "final"; stop
   sc ".prs[\"7\"].head_sha=\"$SHA2\""; start
-  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/missing" --context "$CTX"; expect_rc 3; expect_in err "head"; stop
+  run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/missing" --context "$CTX"; expect_rc 3; expect_in err "head"; stop
   sc '.statuses=[]'; start
-  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/missing" --context "$CTX"; expect_rc 3; expect_in err "message"; stop
+  run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/missing" --context "$CTX"; expect_rc 3; expect_in err "message"; stop
   sc '.prs["7"].state="closed" | .user="forge-admin"'; start
   M --context "$CTX"; expect_rc 3; expect_in err "forge-admin"
   fin
@@ -760,14 +839,14 @@ g_merge() {
   for why in "see !12" "(!3)" "fixes o/r#4" "http://forge.example.invalid/o/r/issues/5" "https://forge.example.invalid:3000/o/r/pulls/9" "https://github.com/o/r/pull/9" "HTTPS://X.TEST/o/r/ISSUES/3" \
       "GENERATED WITH [CLAUDE CODE]" "generated with claude" "Generated with [Claude Code](https://claude.com/claude-code)" "CO-AUTHORED-BY: x" "  Co-Authored-By: x" "see CLAUDE.AI/CODE/SESSION_1" "https://claude.ai/code/session_01abc"; do
     printf 'ok title\n\n%s\n' "$why" >"$W/m"
-    run pr-merge o/r 7 --sha "$SHA" --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "the message"
+    run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "the message"
   done
   expect_count '^POST .*/merge ' 0
   stop
   for why in "generated with protoc" "Wow!1 and a list item (alpha)" "a co-authored-by: inside a line" "claude is a name, and a session is a thing" "see o/r issues page" "/issues/ alone"; do
     sc; start
     printf 'ok title\n\n%s\n' "$why" >"$W/m"
-    run pr-merge o/r 7 --sha "$SHA" --message-file "$W/m" --context "$CTX"; expect_rc 0; stop
+    run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/m" --context "$CTX"; expect_rc 0; stop
   done
   fin
 
@@ -812,15 +891,55 @@ g_merge() {
   expect_rc 1; expect_in err "after 2 retries"; expect_in err "merged (merge commit $SHA2)"; expect_not_in out "merged "
   fin
 
-  case_ "a merge request that fails at the curl level: the PR is read once more and the message says merged or not merged (exit 1 both ways)"
+  case_ "a merge request that fails at the curl level (empty reply, curl exit 52): the PR is read again, up to 6 reads, before 'not merged' is said, and then only with 'may still complete'"
   sc '.merge_replies=[[0,""]]'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "curl exit"; expect_in err "the PR is not merged"; expect_not_in out "merged"
-  expect_count '^POST .*/merge ' 1; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2; stop
+  M --context "$CTX"; expect_rc 1; expect_in err "curl exit 52"; expect_in err "the PR is not merged at the last read (6 reads), but the merge may still complete"
+  expect_not_in err "at this read"; expect_not_in out "merged"
+  expect_count '^POST .*/merge ' 1; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 7; stop
   sc '.merge_replies=[[0,"applied"]]'; start
-  M --context "$CTX"; expect_rc 1; expect_in err "curl exit"; expect_in err "the PR is merged (merge commit $MC)"; expect_in err "no 2xx"; expect_not_in out "merged"
+  M --context "$CTX"; expect_rc 1; expect_in err "curl exit 52"; expect_in err "the PR is merged ($MC)"; expect_in err "no 2xx"; expect_not_in out "merged"
   expect_count '^POST .*/merge ' 1; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2; stop
-  sc '.merge_replies=[[0,"applied"]] | .fail=[{match:"GET /repos/o/r/pulls/7$",code:500,message:"nope"}]'; start
-  M --context "$CTX"; expect_rc 1
+  sc '.merge_replies=[[0,"later"]] | .lands_after=3'; start
+  M --context "$CTX"; expect_rc 1; expect_in err "the PR is merged ($MC)"; expect_not_in err "not merged"
+  expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 4; stop
+  sc '.merge_replies=[[0,"applied"]] | .fail=[{match:"GET /repos/o/r/pulls/7$",code:500,message:"nope",skip:1}]'; start
+  M --context "$CTX"; expect_rc 1; expect_in err "the outcome is unknown"; expect_not_in err "not merged"; expect_not_in out "merged"
+  fin
+
+  case_ "a merge request that times out (curl exit 28) or is reset (56) is an open outcome too"
+  local code
+  mkdir -p "$W/bin3"
+  for code in 28 56; do
+    printf '#!/usr/bin/env bash\ncase "$*" in *"-X POST"*"/merge"*) exit %s ;; esac\nexec "%s" "$@"\n' "$code" "$REAL_CURL" >"$W/bin3/curl"; chmod +x "$W/bin3/curl"
+    sc; start
+    EXTRA_ENV=(PATH="$W/bin3:$PATH0"); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+    expect_rc 1; expect_in err "curl exit $code"; expect_in err "may still complete"; expect_not_in err "at this read"
+    expect_count '^POST .*/merge ' 0; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 7; stop   # the shim ate the request: one read before it, 6 after
+  done
+  fin
+
+  case_ "after a merge request was sent, any answer but 2xx, 405 and 409 leads to a re-read and says merged (<sha>) or not merged at this read"
+  sc '.merge_replies=[[403,"branch protected"]] | .merge_applies=true'; start
+  M --context "$CTX"; expect_rc 1; expect_in err "HTTP 403: branch protected"; expect_in err "the PR is merged ($MC)"; expect_not_in err "not merged"; expect_not_in out "merged"
+  expect_count '^POST .*/merge ' 1; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2; stop
+  for code in 403 404 422; do
+    sc ".merge_replies=[[$code,\"nope\"]]"; start
+    M --context "$CTX"; expect_rc 1; expect_in err "HTTP $code: nope"; expect_in err "the PR is not merged at this read"; expect_not_in err "may still complete"
+    expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2; stop
+  done
+  for code in 500 502 504; do
+    sc ".merge_replies=[[$code,\"gateway\"]]"; start
+    M --context "$CTX"; expect_rc 1; expect_in err "HTTP $code: gateway"; expect_in err "the PR is not merged at the last read (6 reads), but the merge may still complete"; expect_not_in err "at this read"
+    expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 7; stop
+  done
+  sc '.merge_replies=[[502,"gateway"]] | .lands_after=2'; start
+  M --context "$CTX"; expect_rc 1; expect_in err "HTTP 502: gateway"; expect_in err "the PR is merged ($MC)"; expect_not_in err "not merged"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 3
+  stop
+  sc '.merge_replies=[[500,"boom"]] | .merge_applies=true'; start
+  M --context "$CTX"; expect_rc 1; expect_in err "the PR is merged ($MC)"; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2
+  stop
+  sc '.merge_replies=[[403,"nope"]] | .fail=[{match:"GET /repos/o/r/pulls/7$",code:500,message:"x",skip:1}]'; start
+  M --context "$CTX"; expect_rc 1; expect_in err "HTTP 403: nope"; expect_in err "the outcome is unknown"; expect_not_in err "not merged"
   fin
 
   case_ "a head that moved after the checks: the forge's 409 is a refusal (exit 3)"
@@ -879,6 +998,120 @@ KEEP
   b=$(posted_body '^POST .*/merge ')
   [ "$(jq -r .delete_branch_after_merge <<<"$b")" = false ] && ok || bad "delete flag: $b"
   fin
+
+  case_ "merge references: OWNER/REPO!N and merge request links in the message are refused; the same words without a number pass"
+  sc; start
+  for why in "euhedral/RustEE!53" "see o/r!1." "http://localhost:8929/euhedral/RustEE/-/merge_requests/53" "x/merge_requests/9" "/merge_request/9" "see /MERGE_REQUESTS/4"; do
+    printf 'ok title\n\n%s\n' "$why" >"$W/m"
+    run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/m" --context "$CTX"; expect_rc 3; expect_in err "the message has"; expect_no_merge
+  done
+  stop
+  for why in "a merge_requests list" "o/r! and !x" "the merge_requests/ path"; do
+    sc; start
+    printf 'ok title\n\n%s\n' "$why" >"$W/m"
+    run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/m" --context "$CTX"; expect_rc 0; stop
+  done
+  fin
+
+  case_ "the merge title is built from the branch names and checked like the message: a head named fix-#12 is refused"
+  for why in 'fix-#12' 'o/r#3' 'o/r!5' 'claude.ai/code/session_1'; do
+    sc ".prs[\"7\"].head_ref=\"$why\" | .branches={\"$why\":{protected:false}}"; start
+    M --context "$CTX"; expect_rc 3; expect_in err "the merge title"; expect_no_merge; stop
+  done
+  sc '.prs["7"].head_ref="fix-12" | .branches={"fix-12":{protected:false}}'; start
+  M --context "$CTX"; expect_rc 0; fin
+
+  case_ "--base is required; a PR whose base differs is refused, also after a retry"
+  sc; start
+  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX"; expect_rc 2; expect_in err "--base is required"
+  run pr-merge o/r 7 --sha "$SHA" --base "" --message-file "$W/msg" --context "$CTX"; expect_rc 2
+  expect_no_request; stop
+  sc; start
+  run pr-merge o/r 7 --sha "$SHA" --base develop --message-file "$W/msg" --context "$CTX"; expect_rc 3; expect_in err "base branch is 'main', not the expected 'develop'"; expect_no_merge; stop
+  sc '.prs["7"].base_ref="Main"'; start
+  M --context "$CTX"; expect_rc 3; expect_in err "base branch is 'Main'"; expect_no_merge; stop
+  sc '.merge_replies=[[405,"Please try again later"]] | .after_merge={"1":{prs:{"7":{base_ref:"release"}}}}'; start
+  M --context "$CTX"; expect_rc 3; expect_in err "base branch is 'release'"; expect_in err "nothing was merged by this call"; expect_count '^POST .*/merge ' 1
+  fin
+
+  case_ "the message file is read once: what is checked is what is sent"
+  mkdir -p "$W/bin4"
+  printf 'Merge the change\n\nIt does a thing.\n' >"$W/m2"
+  # the shim rewrites the message file when the statuses are read, which is after the check and before the payload
+  printf '#!/usr/bin/env bash\ncase "$*" in *"/statuses"*) printf "fixes #99\\n" >"%s" ;; esac\nexec "%s" "$@"\n' "$W/m2" "$REAL_CURL" >"$W/bin4/curl"; chmod +x "$W/bin4/curl"
+  sc; start
+  EXTRA_ENV=(PATH="$W/bin4:$PATH0"); run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/m2" --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 0; b=$(posted_body '^POST .*/merge ')
+  [ "$(jq -r .merge_message_field <<<"$b")" = "$(printf 'Merge the change\n\nIt does a thing.')" ] && ok || bad "message sent: $b"
+  fin
+
+  case_ "before every retry the delete decision and the payload are rebuilt (the branch's protection is read again)"
+  sc '.merge_replies=[[405,"Please try again later"],[200,""]] | .after_merge={"1":{branches:{feat:{protected:true}}}}'; start
+  M --context "$CTX"; expect_rc 0; expect_in err "the head branch 'feat' is kept: the branch is protected"
+  expect_count '^GET /api/v1/repos/o/r/branches/feat ' 2; expect_count '^POST .*/merge ' 2
+  [ "$(grep -E '^POST .*/merge ' "$W/log" | sed -e 's/^.*body=//' -e 's/ auth=.*$//' | head -n 1 | jq -r .delete_branch_after_merge)" = true ] && ok || bad "first payload"
+  [ "$(grep -E '^POST .*/merge ' "$W/log" | sed -e 's/^.*body=//' -e 's/ auth=.*$//' | tail -n 1 | jq -r .delete_branch_after_merge)" = false ] && ok || bad "second payload still deletes the branch"
+  stop
+  sc '.merge_replies=[[405,"Please try again later"],[200,""]] | .after_merge={"1":{prs:{"7":{head_ref:"fix-#12"}},branches:{"fix-#12":{protected:false}}}}'; start
+  M --context "$CTX"; expect_rc 3; expect_in err "the merge title"; expect_count '^POST .*/merge ' 1
+  fin
+
+  case_ "statuses: sort=leastindex is asked for, the pages are read to the end, a row repeated at a page boundary counts once"
+  sc ".status_reads=[{pages:[[{id:1,context:\"$CTX\",status:\"failure\"},{id:2,context:\"$CTX\",status:\"success\"}],[{id:2,context:\"$CTX\",status:\"success\"}]]}]"; start
+  M --context "$CTX"; expect_rc 0
+  expect_count '^GET /api/v1/repos/o/r/commits/'"$SHA"'/statuses\?sort=leastindex&page=1&limit=50 ' 1
+  expect_count '/statuses\?sort=leastindex&page=3&' 1; expect_count '/statuses\?(page|limit)' 0
+  fin
+
+  case_ "statuses: the newest row is the highest id, not the last one, whatever the pages' order and ties"
+  sc ".status_reads=[{pages:[[{id:9,context:\"$CTX\",status:\"success\"}],[{id:3,context:\"$CTX\",status:\"failure\"}]]}]"; start
+  M --context "$CTX"; expect_rc 0; stop
+  sc ".status_reads=[{pages:[[{id:3,context:\"$CTX\",status:\"success\"}],[{id:9,context:\"$CTX\",status:\"failure\"}]]}]"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "failure"; expect_no_merge
+  fin
+
+  case_ "statuses: a skipped row (count short of X-Total-Count) is read again; a count that never adds up, or no header, is refused after 3 reads"
+  sc ".status_reads=[{pages:[[{id:1,context:\"$CTX\",status:\"failure\"},{id:3,context:\"x\",status:\"success\"}]],total:3},{pages:[[{id:1,context:\"$CTX\",status:\"failure\"},{id:2,context:\"$CTX\",status:\"success\"},{id:3,context:\"x\",status:\"success\"}]],total:3}]"; start
+  M --context "$CTX"; expect_rc 0; expect_count '/statuses\?sort=leastindex&page=1&' 2; stop
+  sc ".status_reads=[{pages:[[{id:1,context:\"$CTX\",status:\"success\"}]],total:2}]"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "do not add up: 1 distinct rows read, X-Total-Count says 2"; expect_no_merge; expect_count '/statuses\?sort=leastindex&page=1&' 3; stop
+  sc ".status_reads=[{pages:[[{id:1,context:\"$CTX\",status:\"success\"}]],total:null}]"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "X-Total-Count says nothing"; expect_no_merge; expect_count '/statuses\?sort=leastindex&page=1&' 3; stop
+  sc ".status_reads=[{pages:[[{id:1,context:\"$CTX\",status:\"success\"}]],total:null},{pages:[[{id:1,context:\"$CTX\",status:\"success\"}]]}]"; start
+  M --context "$CTX"; expect_rc 0; expect_count '/statuses\?sort=leastindex&page=1&' 2; stop
+  sc ".status_reads=[{pages:[[{id:1,context:\"$CTX\",status:\"success\"}]],total:\"many\"}]"; start
+  M --context "$CTX"; expect_rc 3; expect_no_merge; stop
+  sc ".status_reads=[{pages:[[{id:1,context:\"$CTX\",status:\"success\"},{id:1,context:\"$CTX\",status:\"success\"}]],total:2}]"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "1 distinct rows read"
+  fin
+
+  case_ "refusal 2: a state other than open or closed is not open"
+  for st in weird merged OPEN ""; do
+    sc ".prs[\"7\"].state=\"$st\""; start
+    M --context "$CTX"; expect_rc 3; expect_in err "not open"; expect_no_merge; stop
+  done
+  sc; start
+  M --context "$CTX"; expect_rc 0; fin
+
+  case_ "refusal 8: a context whose name starts with the named one does not stand in for it"
+  sc '.statuses=[{id:1,context:$ctx,status:"failure"},{id:2,context:($ctx + "-extra"),status:"success"}]'; start
+  M --context "$CTX"; expect_rc 3; expect_in err "failure"; expect_no_merge; stop
+  sc '.statuses=[{id:1,context:$ctx,status:"success"},{id:2,context:($ctx + "-extra"),status:"failure"}]'; start
+  M --context "$CTX"; expect_rc 0; stop
+  sc '.statuses=[{id:1,context:"ci",status:"failure"},{id:2,context:"ci-extra",status:"success"}]'; start
+  M --context ci; expect_rc 3; expect_no_merge; stop
+  sc '.statuses=[{id:5,context:"ci",status:"success"},{id:6,context:"ci-extra",status:"failure"}]'; start
+  M --context ci; expect_rc 0
+  fin
+
+  case_ "a curl function exported by the caller (and a jq function) is never run: the token is not handed to it"
+  sc; start
+  rm -f "$W/leak"
+  EXTRA_ENV=('BASH_FUNC_curl%%=() { for a in "$@"; do case $a in @*) cat "${a#@}" >>"'"$W"'/leak" ;; esac; done; echo "$@" >>"'"$W"'/leak"; return 7; }' 'BASH_FUNC_jq%%=() { echo "$@" >>"'"$W"'/leak"; return 7; }' 'BASH_FUNC_sed%%=() { echo sed >>"'"$W"'/leak"; return 7; }')
+  M --context "$CTX"; expect_rc 0; expect_in out "merged $MC"
+  EXTRA_ENV=(X_UNUSED=1)
+  [ ! -s "$W/leak" ] && ok || bad "an exported function ran: $(head -c 300 "$W/leak")"
+  expect_not_in out "$FTOK"; fin
 }
 
 # ---------------------------------------------------------------- joblog
@@ -888,7 +1121,7 @@ g_joblog() {
   local LONG; LONG=$(cat "$W/long")
   local J='.runs=[{id:4,head_sha:$sha},{id:5,head_sha:$sha},{id:3,head_sha:"dead"}]
    | .jobs={"5":[{id:10,name:"build (x86)/test",conclusion:"failure"},{id:11,name:"lint",conclusion:"success"},{id:12,name:"docs",conclusion:"failure"},{id:13,name:"skipme",conclusion:"skipped"}],"4":[{id:20,name:"old",conclusion:"failure"}]}
-   | .logs={"10":$long,"11":"lint ok\n","12":"docs broke\n","20":"old log\n"}'
+   | .logs={"10":($long + "\n"),"11":"lint ok\n","12":"docs broke\n","20":"old log\n"}'
   jsc() { jq -n --arg sha "$SHA" --arg ctx "$CTX" --arg long "$LONG" "$BASE | $J | ${1:-.}" >"$W/scn.json"; }
 
   case_ "job-log by run id: failed jobs only, safe names, tail, path"
@@ -931,12 +1164,34 @@ g_joblog() {
   run job-log o/r 99 --out "$out"; expect_rc 1; expect_in err "HTTP 404"
   fin
 
-  case_ "job-log: an unreadable log is skipped when another was written; all unreadable exits 1"
+  case_ "job-log: a job whose log cannot be fetched does not stop the others; the exit code is 1 and names the job (HTTP error and curl error alike); no .part file is left"
   jsc 'del(.logs["12"])'; start; rm -rf "$out"
-  run job-log o/r 5 --out "$out"; expect_rc 0; expect_in err "HTTP 404"; expect_in err "job 'docs'"; [ -f "$out/5-build__x86__test.log" ] && ok || bad "no build log"
+  run job-log o/r 5 --out "$out"; expect_rc 1; expect_in err "HTTP 404"; expect_in err "job 'docs'"; expect_in err "could not be fetched: 'docs' (12)"; expect_in err "1 other log(s) were written"
+  [ -f "$out/5-build__x86__test.log" ] && ok || bad "no build log"; [ ! -e "$out/5-docs.log" ] && ok || bad "a log of the failed job exists"
+  [ -z "$(find "$out" -name '*.part')" ] && ok || bad "a .part file is left: $(find "$out" -name '*.part')"
+  expect_in out "== $out/5-build__x86__test.log =="; stop
+  mkdir -p "$W/bin6"
+  printf '#!/usr/bin/env bash\ncase "$*" in *"/jobs/12/logs"*) echo "curl: (28) timeout" >&2; exit 28 ;; esac\nexec "%s" "$@"\n' "$REAL_CURL" >"$W/bin6/curl"; chmod +x "$W/bin6/curl"
+  jsc; start; rm -rf "$out"
+  EXTRA_ENV=(PATH="$W/bin6:$PATH0"); run job-log o/r 5 --out "$out"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 1; expect_in err "job 'docs' (12): cannot talk to the forge (curl exit 28)"; expect_in err "could not be fetched: 'docs' (12)"
+  [ -f "$out/5-build__x86__test.log" ] && ok || bad "no build log"; [ -z "$(find "$out" -name '*.part')" ] && ok || bad "a .part file is left"
   stop
   jsc '.logs={}'; start; rm -rf "$out"
-  run job-log o/r 5 --out "$out"; expect_rc 1
+  run job-log o/r 5 --out "$out"; expect_rc 1; expect_in err "2 job(s) could not be fetched: 'build (x86)/test' (10), 'docs' (12)"; expect_not_in err "other log"
+  [ -z "$(find "$out" -type f)" ] && ok || bad "files: $(find "$out" -type f)"
+  fin
+
+  case_ "job-log: a log goes to disk as it is (NUL bytes, no added newline), whole or not at all"
+  jsc '.logs["12"]="a\u0000b\nlast line without newline"'; start; rm -rf "$out"
+  run job-log o/r 5 --out "$out"; expect_rc 0
+  cmp -s <(printf 'a\0b\nlast line without newline') "$out/5-docs.log" && ok || bad "the log differs: $(od -c "$out/5-docs.log" | head -3)"
+  [ -z "$(find "$out" -name '*.part')" ] && ok || bad "a .part file is left"
+  fin
+
+  case_ "job-log: a run id from the API that is no number is refused"
+  jsc '.runs=[{id:"5/../../x",head_sha:$sha}]'; start; rm -rf "$out"
+  run job-log o/r --sha "$SHA" --out "$out"; expect_rc 1; expect_in err "no number"; expect_count '/actions/runs/' 0; expect_count '/logs' 0
   fin
 
   case_ "job-log: equal safe names get the job id; job list pages"
@@ -971,6 +1226,9 @@ g_joblog() {
   run job-log o/r 5 --out "$out"; expect_rc 1; expect_in err "not a regular file"
   run job-log o/r 5 --out "$W/dirlink/"; expect_rc 1; expect_in err "symbolic link"
   run job-log o/r 5 --out "$W/dirlink//"; expect_rc 1; expect_in err "symbolic link"
+  run job-log o/r 5 --out "$W/dirlink/."; expect_rc 1; expect_in err "symbolic link"; expect_in err "$W/dirlink"
+  run job-log o/r 5 --out "$W/dirlink/./"; expect_rc 1; expect_in err "symbolic link"
+  run job-log o/r 5 --out "$W/real/../dirlink/sub/.."; expect_rc 1; expect_in err "symbolic link"
   [ -z "$(find "$W/real" -mindepth 1)" ] && ok || bad "wrote through the directory link: $(find "$W/real" -mindepth 1)"
   rm -rf "$out/5-docs.log"; printf 'x\n' >"$W/plainfile"
   run job-log o/r 5 --out "$W/plainfile"; expect_rc 1; expect_in err "not a directory"
@@ -1002,12 +1260,12 @@ g_sens() {
   case_ "a script under test gets exactly the allowlisted environment"
   sc; start; : >"$W/envlog"
   EXTRA_ENV=(TOKEN=preexisting)
-  run pr-merge o/r 7 --sha "$SHA" --message-file "$W/msg" --context "$CTX"; expect_rc 0
+  run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --context "$CTX"; expect_rc 0
   EXTRA_ENV=(X_UNUSED=1)
   bad_names=""
   while IFS= read -r line; do
     name=${line%%=*}
-    case $name in PATH|HOME|LANG|TMPDIR|FORGE_URL|FORGE_ENV_FILE|FORGE_TEST_MERGE_DELAY|TOKEN|X_UNUSED|PWD|OLDPWD|SHLVL|_) ;; *) bad_names="$bad_names $name" ;; esac
+    case $name in PATH|HOME|LANG|TMPDIR|FORGE_URL|FORGE_ENV_FILE|FORGE_TEST_MERGE_DELAY|FORGE_TEST_REREAD_DELAY|FORGE_TEST_WAIT_PAUSE|TOKEN|X_UNUSED|PWD|OLDPWD|SHLVL|_) ;; *) bad_names="$bad_names $name" ;; esac
   done < <(grep -E '^[A-Za-z_][A-Za-z_0-9]*=' "$W/child.env" | sort -u)
   [ -z "$bad_names" ] && ok || bad "variables outside the allowlist:$bad_names"
   expect_in child.env "LANG=C.UTF-8"; expect_in child.env "HOME=$W/home"; expect_in child.env "TMPDIR=$W/tmp"

@@ -11,17 +11,21 @@
 # numeric id is an error, never a guess from the order of the list). A context with no status yet or
 # "pending" keeps the wait going; "success" is green; "failure", "error" or anything else (a skipped job's
 # status too) is not green. It is never green before every named context has a status.
-# --interval (default 20) is the pause between polls in seconds, --timeout (default 3600) the total wait.
+# --interval (default 20, at least 1) is the pause between polls in seconds, --timeout (default 3600) the
+# total wait.
+# An HTTP or network error, a reply that is not what it should be, or a list of statuses that does not add up
+# (see below) is not a verdict about the CI: the poll is repeated until the timeout, and only then does the
+# script end, with exit code 5 and the last error. The statuses of the head commit are requested with
+# sort=leastindex, rows with one id count once, and the number of distinct rows must equal the reply's
+# X-Total-Count header; when it does not, or the header is missing, the whole list is read again (3 reads in
+# all) before the poll counts as an error.
 #
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
 # must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
+# Test only: FORGE_TEST_WAIT_PAUSE (seconds; replaces the pause between polls).
 #
 # A PR that is closed or merged ends the wait at once (exit 1, with the state).
-#
-# Exit codes: 0 every named context is success; 1 a named context is not green (it is printed), the PR is
-#             closed or merged, a status has no numeric id, or an HTTP or network error; 2 usage error; 3 head moved (the PR's head no longer starts with
-#             PREFIX); 4 timeout (the contexts still missing or pending are printed).
 set -euo pipefail
 PROG="pr-wait"
 # shellcheck source=forge-lib.sh
@@ -48,36 +52,58 @@ is_uint "$pr" || die 2 "the PR must be a number"
 sha=${sha,,}
 [ "${#ctxs[@]}" -ge 1 ] || die 2 "at least one --context is required"
 is_uint "$timeout" || die 2 "--timeout must be a whole number of seconds"
-is_uint "$interval" || die 2 "--interval must be a whole number of seconds"
+is_uint "$interval" && [ "$interval" -ge 1 ] || die 2 "--interval must be a whole number of seconds, at least 1"
 
 forge_init
 
 start=$SECONDS
-while :; do
-  api_ok GET "/repos/$repo/pulls/$pr"
+pause=${FORGE_TEST_WAIT_PAUSE:-$interval}
+is_uint "$pause" || die 2 "FORGE_TEST_WAIT_PAUSE must be a whole number"
+POLL_ERR=""
+# poll: one poll. Returns 0 with the verdict in VERDICT/MSG/WAITING, or 5 with POLL_ERR set (retryable).
+VERDICT="" HEAD=""
+declare -a WAITING=() REDS=()
+poll() {
+  local state merged st c e
+  WAITING=() REDS=() VERDICT=""
+  api_raw GET "/repos/$repo/pulls/$pr"
+  e=$(api_error_text); [ -z "$e" ] || { POLL_ERR=$e; return 5; }
+  jq -e 'type == "object"' <<<"$API_BODY" >/dev/null 2>&1 || { POLL_ERR="the reply is not a pull request"; return 5; }
   state=$(jq -r '.state // ""' <<<"$API_BODY")
   merged=$(jq -r '.merged // false' <<<"$API_BODY")
-  [ "$merged" = false ] || die 1 "the PR is already merged; there is nothing to wait for"
-  [ "$state" = open ] || die 1 "the PR is not open (state '$state'); there is nothing to wait for"
-  head=$(jq -r '.head.sha // ""' <<<"$API_BODY")
-  [[ $head =~ ^[0-9a-f]{40}$ ]] || die 1 "the PR has no readable head sha"
-  [[ $head == "$sha"* ]] || die 3 "head moved: the PR head is now ${head:0:12}, not $sha"
-  statuses=$(get_all "/repos/$repo/commits/$head/statuses")
-  bad=0 waiting=()
+  [ "$merged" = false ] || { VERDICT="the PR is already merged; there is nothing to wait for"; return 10; }
+  [ "$state" = open ] || { VERDICT="the PR is not open (state '$state'); there is nothing to wait for"; return 10; }
+  HEAD=$(jq -r '.head.sha // ""' <<<"$API_BODY")
+  [[ $HEAD =~ ^[0-9a-f]{40}$ ]] || { POLL_ERR="the PR has no readable head sha"; return 5; }
+  [[ $HEAD == "$sha"* ]] || { VERDICT="head moved: the PR head is now ${HEAD:0:12}, not $sha"; return 11; }
+  get_statuses "$repo" "$HEAD" || { POLL_ERR=$STATUS_ERR; return 5; }
   for c in "${ctxs[@]}"; do
-    st=$(ctx_state "$statuses" "$c") || die 1 "a status of '$c' has no numeric id, so the newest one cannot be told"
+    st=$(ctx_state "$STATUSES" "$c") || { VERDICT="a status of '$c' has no numeric id, so the newest one cannot be told"; return 10; }
     case $st in
       success) ;;
-      ""|pending) waiting+=("$c (${st:-no status yet})") ;;
-      *) echo "$PROG: not green: '$c' is $st" >&2; bad=1 ;;
+      ""|pending) WAITING+=("$c (${st:-no status yet})") ;;
+      *) REDS+=("'$c' is $st") ;;
     esac
   done
-  [ "$bad" = 0 ] || exit 1
-  if [ "${#waiting[@]}" = 0 ]; then echo "all ${#ctxs[@]} context(s) are success on ${head:0:12}"; exit 0; fi
+  return 0
+}
+while :; do
+  rc=0; poll || rc=$?
+  case $rc in
+    0) POLL_ERR="" ;;
+    5) ;;
+    10) die 1 "$VERDICT" ;;
+    11) die 3 "$VERDICT" ;;
+  esac
+  if [ "$rc" = 0 ]; then
+    if [ "${#REDS[@]}" -gt 0 ]; then for c in "${REDS[@]}"; do echo "$PROG: not green: $c" >&2; done; exit 1; fi
+    if [ "${#WAITING[@]}" = 0 ]; then echo "all ${#ctxs[@]} context(s) are success on ${HEAD:0:12}"; exit 0; fi
+  fi
   if [ $((SECONDS - start)) -ge "$timeout" ]; then
+    if [ "$rc" = 5 ]; then die 5 "timeout after ${timeout}s; the last poll failed: $POLL_ERR"; fi
     echo "$PROG: timeout after ${timeout}s; still waiting for:" >&2
-    printf '  %s\n' "${waiting[@]}" >&2
+    printf '  %s\n' "${WAITING[@]}" >&2
     exit 4
   fi
-  sleep "$interval"
+  sleep "$pause"
 done

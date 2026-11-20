@@ -17,16 +17,26 @@ The scenario (JSON) holds:
   labels            [{id,name}]         (GET /repos/../labels, paged)
   statuses          [{id,context,status}] or statuses_seq: [[..],[..]] (one entry per first-page read); they
                     belong to every head sha of the PRs; statuses_by_sha {"<sha>": [..]} replaces that. A
-                    request for any other ref is a 404, as for a commit that does not exist.
+                    request for any other ref is a 404, as for a commit that does not exist. The list is
+                    served in the order given (the sort parameter is logged, not applied) with an X-Total-Count
+                    header holding its length; status_total overrides it (a number, or null: no header).
+  status_reads      [{pages:[[..],[..]], total: N | null}, ..]: one entry per full read of the statuses (a read
+                    starts with the request for page 1), the last repeats; page k answers pages[k-1], later pages
+                    []; total omitted: the number of distinct ids; null: no header. For a duplicated row, a
+                    skipped row or rows in another order on every read.
   runs              [{id,head_sha,..}]  jobs {"<run>": [{id,name,conclusion}]}  logs {"<job>": "text"}
-  after_merge       {"<k>": {prs: {"<n>": {field: value, ..}}, issue_labels: {..}, statuses: [..]}} applied right
+  after_merge       {"<k>": {prs: {"<n>": {field: value, ..}}, issue_labels: {..}, statuses: [..], branches: {..}}} applied right
                     after the k-th merge request has been answered (1-based): the world changes between retries
   merge_replies     [[code, message(, "raw")], ..] consumed in order, the last repeats (default [[200, ""]]);
                     code 0 closes the connection without an answer (message "applied": the merge happened first)
                     The stub checks head_commit_id against the PR's current head (409 "head out of date") and
                     answers 405 for a title with a work-in-progress prefix, as Gitea does.
   merge_no_effect   true: a 200 merge leaves the PR unmerged
-  fail              [{match: regex over "METHOD /path", code, message}]  forced error replies
+  fail              [{match: regex over "METHOD /path", code, message(, skip, count)}]  forced error replies; the
+                    first skip matching requests are answered normally, then count of them (all, if no count) fail
+  merge_applies     true: a merge answered with an error code (or no answer) has been applied all the same
+  lands_after       K: a merge that was not applied by its answer shows as merged at the K-th read of the PR after
+                    the merge request (1 = the first read)
   cap               page size cap (default 50)
 """
 import json, os, re, socket, sys, urllib.parse
@@ -38,7 +48,7 @@ S = json.load(open(scn_path))
 S.setdefault("cap", 50)
 S.setdefault("user", "agents")
 S.setdefault("merge_replies", [[200, ""]])
-state = {"merge_i": 0, "status_i": 0, "pr_reads": {}, "next_pr": 100}
+state = {"landing": None, "fail_n": {}, "merge_i": 0, "status_i": 0, "sr_i": 0, "pr_reads": {}, "next_pr": 100}
 V = "/api/v1"
 
 
@@ -73,7 +83,7 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def send(self, code, obj=None, text=None):
+    def send(self, code, obj=None, text=None, headers=None):
         if text is not None:
             body = text.encode(); ctype = "text/plain"
         else:
@@ -81,10 +91,21 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, str(v))
         self.end_headers()
         self.wfile.write(body)
 
+    def apply_merge(self, n):
+        pr = S["prs"][n]
+        pr["merged"] = True; pr["state"] = "closed"; pr["merge_commit_sha"] = "c" * 40
+
     def pr_json(self, n):
+        if state["landing"] is not None:
+            state["landing"] -= 1
+            if state["landing"] <= 0:
+                state["landing"] = None
+                self.apply_merge(n)
         pr = dict(S["prs"][n])
         seq = pr.get("head_seq") or [pr.get("head_sha", "a" * 40)]
         i = state["pr_reads"].get(n, 0)
@@ -111,6 +132,8 @@ class H(BaseHTTPRequestHandler):
                 S.setdefault("issue_labels", {}).update(v.get("issue_labels", {}))
                 if "statuses" in v:
                     S["statuses"] = v["statuses"]
+                for b, upd in v.get("branches", {}).items():
+                    S.setdefault("branches", {}).setdefault(b, {}).update(upd)
 
     def go1(self, method):
         u = urllib.parse.urlparse(self.path)
@@ -125,8 +148,12 @@ class H(BaseHTTPRequestHandler):
         if not ok:
             return self.send(401, {"message": "bad token"})
         path = u.path[len(V):] if u.path.startswith(V) else u.path
-        for fl in S.get("fail", []):
+        for k, fl in enumerate(S.get("fail", [])):
             if re.search(fl["match"], method + " " + path):
+                seen = state["fail_n"].get(k, 0)
+                state["fail_n"][k] = seen + 1
+                if seen < fl.get("skip", 0) or ("count" in fl and seen >= fl.get("skip", 0) + fl["count"]):
+                    continue
                 return self.send(fl["code"], {"message": fl.get("message", "forced failure")})
         if method == "GET" and path == "/user":
             return self.send(200, S["user_raw"] if "user_raw" in S else {"login": S["user"]})
@@ -169,8 +196,9 @@ class H(BaseHTTPRequestHandler):
             if code == 0:  # no answer at all: drop the connection (after applying the merge when asked)
                 state["merge_i"] += 1
                 if msg == "applied":
-                    pr = S["prs"][r.group(1)]
-                    pr["merged"] = True; pr["state"] = "closed"; pr["merge_commit_sha"] = "c" * 40
+                    self.apply_merge(r.group(1))
+                elif S.get("lands_after"):
+                    state["landing"] = S["lands_after"]
                 self.after_merge()
                 self.close_connection = True
                 self.connection.shutdown(socket.SHUT_RDWR)
@@ -180,9 +208,10 @@ class H(BaseHTTPRequestHandler):
                 self.after_merge()
                 return self.send(code, text=msg)
             state["merge_i"] += 1
-            if code < 300 and not S.get("merge_no_effect"):
-                pr = S["prs"][r.group(1)]
-                pr["merged"] = True; pr["state"] = "closed"; pr["merge_commit_sha"] = "c" * 40
+            if (code < 300 or S.get("merge_applies")) and not S.get("merge_no_effect"):
+                self.apply_merge(r.group(1))
+            elif code >= 300 and S.get("lands_after"):
+                state["landing"] = S["lands_after"]
             self.after_merge()
             return self.send(code, {"message": msg} if msg else None)
         r = re.match(r"^/issues/(\d+)/labels$", rest)
@@ -193,20 +222,35 @@ class H(BaseHTTPRequestHandler):
         r = re.match(r"^/commits/([^/]+)/statuses$", rest)
         if method == "GET" and r:
             ref = urllib.parse.unquote(r.group(1))
+            pg = q.get("page", ["1"])[0]
+            if "status_reads" in S:
+                if pg == "1":
+                    state["sr_i"] += 1
+                rd = S["status_reads"]
+                ent = rd[min(state["sr_i"], len(rd)) - 1]
+                pages = ent["pages"]
+                items = pages[int(pg) - 1] if int(pg) <= len(pages) else []
+                if "total" in ent:
+                    total = ent["total"]
+                else:
+                    total = len({x.get("id") for p_ in pages for x in p_})
+                return self.send(200, items, headers=({} if total is None else {"X-Total-Count": total}))
             if "statuses_by_sha" in S:
                 if ref not in S["statuses_by_sha"]:
                     return self.send(404, {"message": "commit does not exist"})
-                return self.send(200, page(S["statuses_by_sha"][ref], q))
-            if ref not in head_shas():
-                return self.send(404, {"message": "commit does not exist"})
-            if "statuses_seq" in S:
-                seq = S["statuses_seq"]
-                if q.get("page", ["1"])[0] == "1":
-                    state["status_i"] += 1
-                items = seq[min(state["status_i"], len(seq)) - 1]
+                full = S["statuses_by_sha"][ref]
             else:
-                items = S.get("statuses", [])
-            return self.send(200, page(items, q))
+                if ref not in head_shas():
+                    return self.send(404, {"message": "commit does not exist"})
+                if "statuses_seq" in S:
+                    seq = S["statuses_seq"]
+                    if pg == "1":
+                        state["status_i"] += 1
+                    full = seq[min(state["status_i"], len(seq)) - 1]
+                else:
+                    full = S.get("statuses", [])
+            total = S.get("status_total", len(full))
+            return self.send(200, page(full, q), headers=({} if total is None else {"X-Total-Count": total}))
         if method == "GET" and rest == "/actions/runs":
             runs = S.get("runs", [])
             if "head_sha" in q:

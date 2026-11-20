@@ -8,9 +8,9 @@
 # the title without a prefix; a title that starts with WIP:, [WIP], Draft: or [Draft] (any case) is refused.
 # Unless --promotion is given the title must end with an issue reference "(#N)" or "(OWNER/REPO#N)" and
 # the last non-empty line of the body must be "Closes #N" or "Closes OWNER/REPO#N". With --promotion
-# neither is required and a body that has any closing keyword (close, closes, closed, fix, fixes, fixed,
-# resolve, resolves, resolved; any case) followed by an issue reference (#N, OWNER/REPO#N, an issue URL),
-# anywhere, is refused. A title or body with an attribution line (a Co-Authored-By: line, "Generated with
+# neither is required and a title or body that has any closing keyword (close, closes, closed, fix, fixes,
+# fixed, resolve, resolves, resolved; any case) followed by a reference (#N, OWNER/REPO#N, !N, OWNER/REPO!N,
+# an issue or pull URL), anywhere, is refused. A title or body with an attribution line (a Co-Authored-By: line, "Generated with
 # Claude") or a claude.ai session link is always refused.
 # --label NAME (repeatable): each name must exist exactly once among the repo's labels, or nothing is created.
 # Prints "<number> <html_url>" on one line.
@@ -18,9 +18,6 @@
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
 # must be a regular file of yours with mode 0600 or 0400). Refuses to run under xtrace.
-#
-# Exit codes: 0 opened; 1 HTTP or network error, or a label that is missing or ambiguous (nothing created);
-#             2 usage error, or a refused title/body/token file/URL (nothing sent).
 set -euo pipefail
 PROG="pr-open"
 # shellcheck source=forge-lib.sh
@@ -58,9 +55,12 @@ why=$(printf '%s\n' "$title" | forbidden_text)
 why=$(forbidden_text <"$body_file")
 [ -z "$why" ] || die 2 "refused: the body: $why"
 if [ "$promotion" = 1 ]; then
-  ref='(#[0-9]+|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+|https?://[^[:space:]]*/(issues?|pulls?)/[0-9]+)'
-  ! tr '\n\r' '  ' <"$body_file" | grep -qiE "(^|[^[:alnum:]_])(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:space:]:]*$ref" \
-    || die 2 "refused: a promotion body must not have a closing keyword (Closes, Fixes, Resolves, ...) before an issue reference"
+  ref='(#[0-9]+|![0-9]+|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+[#!][0-9]+|https?://[^[:space:]]*/(issues?|pulls?|merge_requests?)/[0-9]+)'
+  closing="(^|[^[:alnum:]_])(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:space:]:]*$ref"
+  ! tr '\n\r' '  ' <"$body_file" | grep -qiE "$closing" \
+    || die 2 "refused: a promotion body must not have a closing keyword (Closes, Fixes, Resolves, ...) before a reference"
+  ! printf '%s\n' "$title" | grep -qiE "$closing" \
+    || die 2 "refused: a promotion title must not have a closing keyword (Closes, Fixes, Resolves, ...) before a reference"
 else
   [[ $title =~ \(#[0-9]+\)$ || $title =~ \([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+\)$ ]] \
     || die 2 "refused: the title must end with an issue reference (#N) or (OWNER/REPO#N)"
