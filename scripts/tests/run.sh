@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 # Tests of pr-open, pr-wait, pr-merge and job-log against a loopback stub of the Gitea API (forge_stub.py).
 #
 #   run.sh [GROUP]...        groups: lib open wait merge joblog sens envself (default: all)
@@ -6,27 +6,52 @@
 # No test sleeps or reaches a real forge. Each case starts the stub on a free port (the port comes back
 # through a named pipe), runs a script with a made-up token in a temp env file (FORGE_ENV_FILE, mode 0600)
 # and a curl shim that records every argument list, then checks exit code, output, the stub's request log
-# and the curl argument log.
-# Environment: FORGE_SCRIPTS_DIR (the scripts under test, default: the parent directory; point it at a
-# mutated copy to see a group fail), FORGE_TEST_DIR (where the temp dir goes; default $TMPDIR, else ~/.cache).
-# Every script under test and the stub run under "env -i" with PATH, HOME (a fresh directory), LANG=C.UTF-8 and
-# TMPDIR plus what the case sets; nothing else of the caller's environment reaches them.
+# and the curl argument log. A sleep shim first on the scripts' PATH records every pause and returns at once.
+# Environment: FORGE_TEST_DIR (where the temp dir goes), else TMPDIR; with neither the suite refuses (exit 2)
+# and creates nothing. FORGE_SCRIPTS_DIR: the scripts under test (default: the parent directory; point it at a
+# mutated copy to see a group fail).
+# The suite first runs itself again under "env -i" with only PATH, LANG=C.UTF-8, HOME (a fresh empty directory
+# in the temp dir), TMPDIR (inside the temp dir), FORGE_SCRIPTS_DIR and the temp dir's path; nothing else of
+# the caller's environment or home reaches the suite or anything it starts. Every script under test and the
+# stub run under a second "env -i" with PATH, HOME (another fresh directory), LANG=C.UTF-8 and TMPDIR plus
+# what the case sets.
 # shellcheck disable=SC2015,SC2016  # "A && ok || bad" is intended: ok never fails; jq programs sit in single quotes
-set -Eeuo pipefail
 case $- in *x*) echo "run.sh: do not run the tests under xtrace" >&2; exit 2 ;; esac
-# Nothing of the caller's environment may reach a case. This shell drops what it could have been given (an
-# exported function, BASH_ENV, a variable named like one of its own) and every child starts from "env -i"
-# with an allowlist (see CENV below).
+# bash -p: no function from the environment, no BASH_ENV (see the scripts under test); then the run under env -i
+case $- in
+  *p*) ;;
+  *) case ${_FORGE_SUITE_P-} in '') _FORGE_SUITE_P=1 exec /bin/bash -p -- "$0" "$@" ;; esac
+     echo "run.sh: cannot run under /bin/bash -p" >&2; exit 2 ;;
+esac
+unset _FORGE_SUITE_P
+if [ -z "${FORGE_SUITE_W-}" ]; then
+  _root=${FORGE_TEST_DIR:-${TMPDIR:-}}
+  [ -n "$_root" ] || { echo "run.sh: set TMPDIR or FORGE_TEST_DIR to a directory for the suite's temp files" >&2; exit 2; }
+  case $_root in /*) ;; *) _root=$PWD/$_root ;; esac
+  _self=$(readlink -f -- "${BASH_SOURCE[0]}")
+  _sdir=$(readlink -f -- "${FORGE_SCRIPTS_DIR:-${_self%/*}/..}")
+  mkdir -p -- "$_root"
+  _w=$(mktemp -d "$_root/forge-scripts-test.XXXXXX")
+  trap 'rm -rf -- "$_w"' EXIT   # runs only when the exec below fails
+  mkdir -- "$_w/hhome" "$_w/tmp"
+  exec /usr/bin/env -i PATH="$PATH" LANG=C.UTF-8 HOME="$_w/hhome" TMPDIR="$_w/tmp" FORGE_SUITE_W="$_w" \
+    FORGE_SCRIPTS_DIR="$_sdir" /bin/bash -p -- "$_self" "$@"
+fi
+set -Eeuo pipefail
+# The run under env -i: its environment must be the allowlist, whatever set the marker FORGE_SUITE_W.
+W=$FORGE_SUITE_W
+_bad=""
+while read -r _n; do
+  case $_n in PATH|LANG|HOME|TMPDIR|FORGE_SUITE_W|FORGE_SCRIPTS_DIR|PWD|SHLVL|OLDPWD|_) ;; *) _bad="$_bad $_n" ;; esac
+done < <(compgen -e)
+[ -z "$_bad" ] || { echo "run.sh: the environment has more than the allowlist:$_bad" >&2; exit 2; }
+[ "$HOME" = "$W/hhome" ] && [ "$TMPDIR" = "$W/tmp" ] && [ "$LANG" = C.UTF-8 ] && [[ ${W##*/} =~ ^forge-scripts-test\.[A-Za-z0-9]{6}$ ]] \
+  && [ -d "$W" ] && [ ! -L "$W" ] && [ -O "$W" ] || { echo "run.sh: FORGE_SUITE_W, HOME or TMPDIR is not what the first run set" >&2; exit 2; }
+[ -z "$(declare -F)" ] || { echo "run.sh: a shell function came from the environment" >&2; exit 2; }
+unset FORGE_SUITE_W _bad _n
 PATH0=$PATH
-export LC_ALL=C.UTF-8
-unset LANG LANGUAGE LC_COLLATE LC_CTYPE LC_MESSAGES LC_NUMERIC LC_TIME
-while read -r _f; do unset -f "$_f"; done < <(declare -F | awk '{print $3}')
-unset _f BASH_ENV ENV FTOK ENV_OVERRIDE JQ_FAIL_ON EXTRA_ENV TOKEN ENVF FORGE_TEST_MERGE_RETRIES FORGE_TEST_MERGE_DELAY
 here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
-SCRIPTS=$(readlink -f "${FORGE_SCRIPTS_DIR:-$here/..}")
-root=${FORGE_TEST_DIR:-${TMPDIR:-$HOME/.cache}}
-mkdir -p "$root"
-W=$(mktemp -d "$root/forge-scripts-test.XXXXXX")
+SCRIPTS=$FORGE_SCRIPTS_DIR
 STUB_PID=""
 STUB2_PID=""
 cleanup() {
@@ -1357,6 +1382,25 @@ g_envself() {
   RC=0; env -u FORGE_TEST_DIR TMPDIR="$W/tmproot" bash "$here/run.sh" sens >"$W/out" 2>"$W/err" || RC=$?
   expect_rc 0; expect_in out "failed 0"
   [ -d "$W/tmproot" ] && [ -z "$(ls "$W/tmproot")" ] && ok || bad "the suite did not work under TMPDIR, or left files: $(ls "$W/tmproot" 2>&1)"
+
+  case_ "a caller's HOME with a broken ~/.jq (and a ~/.curlrc with -v) does not reach the suite's own jq or anything it starts"
+  mkdir -p "$W/badhome"; printf 'def x: ;;\n' >"$W/badhome/.jq"; printf -- '-v\n' >"$W/badhome/.curlrc"
+  RC=0; HOME="$W/badhome" FORGE_TEST_DIR="$W/nested" bash "$here/run.sh" sens >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 0; expect_in out "failed 0"
+  [ "$(cd "$W/badhome" && find . -mindepth 1 | sort | tr '\n' ' ')" = "./.curlrc ./.jq " ] && ok || bad "the caller's HOME changed: $(ls -A "$W/badhome")"
+  [ ! -e "$W/nested" ] || [ -z "$(ls -A "$W/nested")" ] && ok || bad "the nested suite left files"
+
+  case_ "with neither FORGE_TEST_DIR nor TMPDIR the suite refuses (exit 2, one line) and creates nothing, in HOME or the working directory"
+  mkdir -p "$W/emptyhome" "$W/cwd"
+  RC=0; (cd "$W/cwd" && env -u FORGE_TEST_DIR -u TMPDIR HOME="$W/emptyhome" bash "$here/run.sh" sens) >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 2; expect_in err "set TMPDIR or FORGE_TEST_DIR"
+  [ "$(wc -l <"$W/err")" = 1 ] && [ ! -s "$W/out" ] && ok || bad "more than one line: $(cat "$W/out" "$W/err")"
+  [ -z "$(ls -A "$W/emptyhome")" ] && [ -z "$(ls -A "$W/cwd")" ] && ok || bad "files were created: $(ls -A "$W/emptyhome" "$W/cwd")"
+
+  case_ "a marker set by the caller does not skip the run under env -i"
+  mkdir -p "$W/fakew/forge-scripts-test.abcdef"
+  RC=0; FORGE_SUITE_W="$W/fakew/forge-scripts-test.abcdef" TOKEN=junk bash "$here/run.sh" sens >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 2; expect_in err "more than the allowlist"; [ -d "$W/fakew/forge-scripts-test.abcdef" ] && ok || bad "the fake temp dir was removed"
 }
 
 groups=("$@")
