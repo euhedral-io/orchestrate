@@ -38,12 +38,13 @@
 # successful, ...) is printed and refused, and so is a 409 (the head moved).
 # After a 2xx the PR is re-read: it must say merged; the merge commit sha is printed.
 # Any other answer to the merge request (403, 404, 500, 502, ...) or no answer (timeout, reset) leaves the
-# outcome open, because Gitea merges first and may fail afterwards (deleting the branch, for one). The PR is
+# outcome open: the forge may have merged before it failed (when it deletes the branch, for one). The PR is
 # read again and the message says "the PR is merged (<sha>)" or "the PR is not merged at this read"; exit 1
-# either way. After a curl timeout or reset (curl exit 28, 52, 56) or a 5xx answer the merge may still be
-# running: the PR is read up to 6 times, 5 s apart (the last read about 25 s after the answer), until it says
-# merged; if it never does the message says "not merged at the last read, but the merge may still complete"
-# and the caller must read the PR again before doing anything else.
+# either way. After a 5xx answer or a curl failure other than 6 and 7 (could not resolve, could not connect:
+# nothing was sent), e.g. a timeout or reset (28, 52, 56), the merge may still be running: the PR is read up
+# to 6 times, 5 s apart (the last read about 25 s after the answer), until it says merged; if it never does
+# the message says "not merged at the last read, but the merge may still complete" and the caller must read
+# the PR again before doing anything else.
 #
 # Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
 # GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
@@ -168,7 +169,7 @@ check_statuses() {
 
 # build_payload: decide whether the head branch is deleted, check the merge title, and set PAYLOAD. Run before
 # the first request and again before every retry; nothing of it is kept from an earlier round.
-del=false why="" enc="" dflt="" title="" PAYLOAD=""
+del=false why="" enc="" dflt="" title="" PAYLOAD="" kept_said=""
 build_payload() {
   del=false why="" title="Merge branch '$head_ref' into '$base_ref'"
   # 9 the title is built from the branch names, which may hold what the message may not
@@ -205,7 +206,8 @@ build_payload() {
         fi
       fi
     fi
-    if [ -n "$why" ]; then echo "$PROG: the head branch '$head_ref' is kept: $why" >&2; else del=true; fi
+    if [ -z "$why" ]; then del=true
+    elif [ "$why" != "$kept_said" ]; then echo "$PROG: the head branch '$head_ref' is kept: $why" >&2; kept_said=$why; fi
   fi
   PAYLOAD=$(jq -n -c --arg t "$title" --arg m "$msg" --arg s "$sha" --argjson d "$del" \
     '{do: "merge", merge_title_field: $t, merge_message_field: $m, head_commit_id: $s, delete_branch_after_merge: $d}')
@@ -259,8 +261,8 @@ while :; do
   api_raw POST "/repos/$repo/pulls/$pr/merge" "$PAYLOAD"
   if [ "$API_RC" != 0 ]; then
     case $API_RC in
-      28|52|56) open_outcome "the merge request failed (curl exit $API_RC)" 1 ;;
-      *) open_outcome "the merge request failed (curl exit $API_RC)" 0 ;;
+      6|7) open_outcome "the merge request failed (curl exit $API_RC)" 0 ;;
+      *) open_outcome "the merge request failed (curl exit $API_RC)" 1 ;;
     esac
   fi
   [[ $API_CODE =~ ^[0-9]{3}$ ]] || die 1 "the forge sent no HTTP status"

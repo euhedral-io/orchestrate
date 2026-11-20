@@ -18,6 +18,8 @@ case $- in *x*) echo "run.sh: do not run the tests under xtrace" >&2; exit 2 ;; 
 # exported function, BASH_ENV, a variable named like one of its own) and every child starts from "env -i"
 # with an allowlist (see CENV below).
 PATH0=$PATH
+export LC_ALL=C.UTF-8
+unset LANG LANGUAGE LC_COLLATE LC_CTYPE LC_MESSAGES LC_NUMERIC LC_TIME
 while read -r _f; do unset -f "$_f"; done < <(declare -F | awk '{print $3}')
 unset _f BASH_ENV ENV FTOK ENV_OVERRIDE JQ_FAIL_ON EXTRA_ENV TOKEN ENVF FORGE_TEST_MERGE_RETRIES FORGE_TEST_MERGE_DELAY
 here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
@@ -132,7 +134,7 @@ g_lib() {
   local s
   case_ "help of every script"
   for s in pr-open pr-wait pr-merge job-log; do
-    RC=0; "$SCRIPTS/$s" --help >"$W/out" 2>"$W/err" || RC=$?
+    RC=0; cenv "$SCRIPTS/$s" --help >"$W/out" 2>"$W/err" || RC=$?
     expect_rc 0; expect_in out "Exit codes of pr-open, pr-wait, pr-merge and job-log:"; expect_in out "$s"
     expect_in out "5     pr-wait   an HTTP or network error"
   done
@@ -604,6 +606,23 @@ g_wait() {
   run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0
   fin
 
+  case_ "pr-wait: rows with the same time and different ids: the highest id is the newest, in either order"
+  local T='created_at:"2026-01-01T00:00:00Z",updated_at:"2026-01-01T00:00:00Z"'
+  sc ".statuses=[{id:7,context:\"$A\",status:\"failure\",$T},{id:3,context:\"$A\",status:\"success\",$T}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 1; stop
+  sc ".statuses=[{id:3,context:\"$A\",status:\"success\",$T},{id:7,context:\"$A\",status:\"failure\",$T}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 1; stop
+  sc ".statuses=[{id:8,context:\"$A\",status:\"success\",$T},{id:2,context:\"$A\",status:\"failure\",$T}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0; stop
+  sc ".statuses=[{id:2,context:\"$A\",status:\"failure\",$T},{id:8,context:\"$A\",status:\"success\",$T}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 0
+  fin
+
+  case_ "pr-wait: a server that ignores the page parameter is an error (exit 5 at the timeout)"
+  sc ".status_reads=[{pages:[[{id:1,context:\"$A\",status:\"success\"}],[{id:1,context:\"$A\",status:\"success\"}]],total:1}]"; start
+  run pr-wait o/r 7 --sha "$s7" --context "$A" --interval 1 --timeout 0; expect_rc 5; expect_in err "ignores paging"
+  fin
+
   case_ "pr-wait: a context whose name starts with the named one does not stand in for it"
   sc '.statuses=[{id:1,context:"ci",status:"failure"},{id:2,context:"ci-extra",status:"success"}]'; start
   run pr-wait o/r 7 --sha "$s7" --context ci --interval 1 --timeout 0; expect_rc 1; expect_in err "'ci' is failure"; stop
@@ -909,12 +928,22 @@ g_merge() {
   case_ "a merge request that times out (curl exit 28) or is reset (56) is an open outcome too"
   local code
   mkdir -p "$W/bin3"
-  for code in 28 56; do
+  for code in 28 56 18 55 35; do
     printf '#!/usr/bin/env bash\ncase "$*" in *"-X POST"*"/merge"*) exit %s ;; esac\nexec "%s" "$@"\n' "$code" "$REAL_CURL" >"$W/bin3/curl"; chmod +x "$W/bin3/curl"
     sc; start
     EXTRA_ENV=(PATH="$W/bin3:$PATH0"); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
     expect_rc 1; expect_in err "curl exit $code"; expect_in err "may still complete"; expect_not_in err "at this read"
     expect_count '^POST .*/merge ' 0; expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 7; stop   # the shim ate the request: one read before it, 6 after
+  done
+  fin
+
+  case_ "curl exit 6 and 7 (could not resolve, could not connect) mean nothing was sent: one re-read says not merged at this read"
+  for code in 6 7; do
+    printf '#!/usr/bin/env bash\ncase "$*" in *"-X POST"*"/merge"*) exit %s ;; esac\nexec "%s" "$@"\n' "$code" "$REAL_CURL" >"$W/bin3/curl"; chmod +x "$W/bin3/curl"
+    sc; start
+    EXTRA_ENV=(PATH="$W/bin3:$PATH0"); M --context "$CTX"; EXTRA_ENV=(X_UNUSED=1)
+    expect_rc 1; expect_in err "curl exit $code"; expect_in err "the PR is not merged at this read"; expect_not_in err "may still complete"
+    expect_count '^GET /api/v1/repos/o/r/pulls/7 ' 2; stop
   done
   fin
 
@@ -1083,6 +1112,29 @@ KEEP
   M --context "$CTX"; expect_rc 3; expect_no_merge; stop
   sc ".status_reads=[{pages:[[{id:1,context:\"$CTX\",status:\"success\"},{id:1,context:\"$CTX\",status:\"success\"}]],total:2}]"; start
   M --context "$CTX"; expect_rc 3; expect_in err "1 distinct rows read"
+  fin
+
+  case_ "statuses: rows with the same time and different ids: the highest id is the newest, in either order"
+  local T='created_at:"2026-01-01T00:00:00Z",updated_at:"2026-01-01T00:00:00Z"'
+  sc ".statuses=[{id:7,context:\$ctx,status:\"failure\",$T},{id:3,context:\$ctx,status:\"success\",$T}]"; start
+  M --context "$CTX"; expect_rc 3; expect_in err "failure"; expect_no_merge; stop
+  sc ".statuses=[{id:3,context:\$ctx,status:\"success\",$T},{id:7,context:\$ctx,status:\"failure\",$T}]"; start
+  M --context "$CTX"; expect_rc 3; expect_no_merge; stop
+  sc ".statuses=[{id:8,context:\$ctx,status:\"success\",$T},{id:2,context:\$ctx,status:\"failure\",$T}]"; start
+  M --context "$CTX"; expect_rc 0; stop
+  sc ".statuses=[{id:2,context:\$ctx,status:\"failure\",$T},{id:8,context:\$ctx,status:\"success\",$T}]"; start
+  M --context "$CTX"; expect_rc 0
+  fin
+
+  case_ "statuses: a server that ignores the page parameter is an error, not 500 requests"
+  sc ".status_reads=[{pages:[[{id:1,context:\"$CTX\",status:\"success\"}],[{id:1,context:\"$CTX\",status:\"success\"}],[{id:1,context:\"$CTX\",status:\"success\"}]],total:1}]"; start
+  M --context "$CTX"; expect_rc 1; expect_in err "ignores paging"; expect_count '/statuses\?' 2;
+  fin
+
+  case_ "the kept-branch line is said once, not again on every retry"
+  sc '.merge_replies=[[405,"Please try again later"],[405,"Please try again later"],[200,""]] | .branches.feat.protected=true'; start
+  M --context "$CTX"; expect_rc 0; [ "$(grep -c 'is kept' "$W/err")" = 1 ] && ok || bad "kept lines: $(cat "$W/err")"
+  expect_count '^GET /api/v1/repos/o/r/branches/feat ' 3
   fin
 
   case_ "refusal 2: a state other than open or closed is not open"
@@ -1300,6 +1352,11 @@ g_envself() {
   n=$(sed -n 's/^passed \([0-9]*\),.*/\1/p' "$W/out"); [ "${n:-0}" -ge 20 ] && ok || bad "the nested suite ran too few checks: $(cat "$W/out")"
   [ "$(cat "$W/mark")" = ran ] && ok || bad "BASH_ENV or the exported function reached more than the nested suite itself: $(cat "$W/mark")"
   [ ! -e "$W/nested" ] || [ -z "$(ls "$W/nested")" ] && ok || bad "the nested suite left files"
+
+  case_ "the suite's temp root is TMPDIR when FORGE_TEST_DIR is not set, and is left empty"
+  RC=0; env -u FORGE_TEST_DIR TMPDIR="$W/tmproot" bash "$here/run.sh" sens >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 0; expect_in out "failed 0"
+  [ -d "$W/tmproot" ] && [ -z "$(ls "$W/tmproot")" ] && ok || bad "the suite did not work under TMPDIR, or left files: $(ls "$W/tmproot" 2>&1)"
 }
 
 groups=("$@")

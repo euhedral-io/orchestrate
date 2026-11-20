@@ -12,7 +12,7 @@
 #     there would print the Authorization header) and with --noproxy '*' (the forge is local; a proxy from
 #     the environment must never see the token). This wrapper is the only place that calls curl;
 #   - removes any shell function the caller exported under the name of a command this file or the scripts run
-#     (curl, jq, sed, ...), and calls curl as "command curl";
+#     (curl, jq, sed, ...), calls curl as "command curl" and defines jq as a function that runs "command jq";
 #   - api / api_ok / get_all: one call, one paged list. A failed call prints the HTTP status and the
 #     reply's message field (never headers) and exits 1. API_TOTAL is the reply's X-Total-Count header ("" when
 #     there is none);
@@ -23,6 +23,9 @@ umask 077
 # Functions in the caller's environment (export -f) could shadow the commands used below and see the token.
 builtin unset -f -- curl jq sed grep tr head tail cat stat id sort uniq wc mv rm mkdir sleep dirname readlink realpath timeout \
   command printf echo read test '[' 2>/dev/null || true
+# jq is called through command, like curl, from here on (a function of this name defined later by this file's
+# own scripts would have to be written on purpose)
+jq() { command jq "$@"; }
 
 # A variable that arrives in the caller's environment keeps its export attribute when the script assigns
 # it, and would then reach every child process. Drop the attribute from everything this file sets, before
@@ -45,15 +48,16 @@ usage_print() {
 Exit codes of pr-open, pr-wait, pr-merge and job-log:
   code  script    meaning
   0     all       success: pr-open opened the PR; pr-wait saw every named context success; pr-merge merged
-                  (the merge commit is printed); job-log wrote at least one log
+                  (the merge commit is printed); job-log wrote the log of every job it was to fetch
   1     pr-open   HTTP or network error; a --label that is missing or ambiguous (nothing was created)
         pr-wait   a named context is not green; the PR is closed or merged; a status of a named context has
                   no numeric id
         pr-merge  HTTP or network error; the PR is not merged after a merge call answered 2xx; a merge request
                   whose outcome this call cannot report as its own success (merged by someone else, merged
                   after a failed answer, not merged at the last read, or may still complete)
-        job-log   HTTP or network error; no run, no failed job or no job of that name; a log that cannot be
-                  read or written; a symbolic link where a file or DIR would go
+        job-log   HTTP or network error; no run, no failed job or no job of that name; the log of any job
+                  could not be fetched or written (the other logs are still written; every failed job is
+                  named); a symbolic link where a file or DIR would go
   2     all       usage error, or a refused argument, title, body, token file or forge URL (nothing was sent)
   3     pr-merge  refused: nothing was merged by this call
         pr-wait   the PR's head no longer starts with PREFIX
@@ -194,11 +198,11 @@ api_error_text() {
 STATUSES="" STATUS_ERR=""
 # shellcheck disable=SC2034
 get_statuses() {
-  local path="/repos/$1/commits/$2/statuses" nread=0 p all items n total distinct e
+  local path="/repos/$1/commits/$2/statuses" nread=0 p all items n total distinct e prev
   STATUSES="" STATUS_ERR=""
   while [ "$nread" -lt "$STATUS_READS" ]; do
     nread=$((nread + 1))
-    p=1 all='[]' total=""
+    p=1 all='[]' total="" prev=""
     while :; do
       [ "$p" -le "$MAX_PAGES" ] || { STATUS_ERR="more than $MAX_PAGES pages of statuses"; return 2; }
       api_raw GET "$path?sort=leastindex&page=$p&limit=$LIMIT"
@@ -209,7 +213,9 @@ get_statuses() {
       jq -e 'type == "array"' <<<"$items" >/dev/null || { STATUS_ERR="the statuses reply is not a list"; return 2; }
       n=$(jq 'length' <<<"$items")
       [ "$n" != 0 ] || break
+      [ "$items" != "$prev" ] || { STATUS_ERR="the server ignores paging for the statuses (page $p repeats page $((p - 1)))"; return 2; }
       all=$(jq -c -s 'add' <<<"$all $items")
+      prev=$items
       p=$((p + 1))
     done
     all=$(jq -c '([.[] | select((.id | type) == "number")] | unique_by(.id)) + [.[] | select((.id | type) != "number")]' <<<"$all")
