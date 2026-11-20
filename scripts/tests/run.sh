@@ -422,7 +422,7 @@ g_lib() {
   run pr-wait o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1
   expect_rc 5; expect_in err "cannot talk to the forge"
   run pr-merge o/r 7 --sha "$SHA" --base main --message-file "$W/msg" --no-checks; expect_rc 1; expect_in err "cannot talk to the forge"
-  run pr-open o/r --head feat --base main --title "Add thing (#12)" --body-file "$W/body"; expect_rc 1; expect_in err "cannot talk to the forge"
+  run pr-open o/r --head feat --base main --title "Add thing (#12)" --body-file "$W/body"; expect_rc 1; expect_in err "(curl exit 7); nothing was created"
   run job-log o/r 5 --out "$W/logs"; expect_rc 1; expect_in err "cannot talk to the forge"
 
   case_ "bad repo and unknown option exit 2"
@@ -575,11 +575,47 @@ g_open() {
   expect_count '^POST ' 0
   fin
 
+  case_ "pr-open: once the create request was sent, a timeout, a reset, a 5xx, no status or a 2xx without a number is exit 6 (the PR may exist)"
+  local code
+  mkdir -p "$W/bin8"
+  for code in 28 52 56; do
+    printf '#!/usr/bin/env bash\ncase "$*" in *"-X POST"*"/pulls"*) exit %s ;; esac\nexec "%s" "$@"\n' "$code" "$REAL_CURL" >"$W/bin8/curl"; chmod +x "$W/bin8/curl"
+    sc; start
+    EXTRA_ENV=(PATH="$W/bin8:$W/bin:$PATH0"); run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; EXTRA_ENV=(X_UNUSED=1)
+    expect_rc 6; expect_in err "curl exit $code"; expect_in err "the PR may exist: look for it (head feat, base main)"; expect_not_in out "http"; stop
+  done
+  for code in 6 7; do
+    printf '#!/usr/bin/env bash\ncase "$*" in *"-X POST"*"/pulls"*) exit %s ;; esac\nexec "%s" "$@"\n' "$code" "$REAL_CURL" >"$W/bin8/curl"; chmod +x "$W/bin8/curl"
+    sc; start
+    EXTRA_ENV=(PATH="$W/bin8:$W/bin:$PATH0"); run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; EXTRA_ENV=(X_UNUSED=1)
+    expect_rc 1; expect_in err "curl exit $code"; expect_in err "nothing was created"; stop
+  done
+  printf '#!/usr/bin/env bash\ncase "$*" in *"-X POST"*"/pulls"*) printf "{}\\n\\nxyz"; exit 0 ;; esac\nexec "%s" "$@"\n' "$REAL_CURL" >"$W/bin8/curl"; chmod +x "$W/bin8/curl"
+  sc; start
+  EXTRA_ENV=(PATH="$W/bin8:$W/bin:$PATH0"); run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; EXTRA_ENV=(X_UNUSED=1)
+  expect_rc 6; expect_in err "no HTTP status"; expect_in err "the PR may exist"; stop
+  for code in 500 502 504; do
+    sc ".fail=[{match:\"POST /repos/o/r/pulls\",code:$code,message:\"gateway\"}]"; start
+    run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; expect_rc 6; expect_in err "HTTP $code: gateway; the PR may exist"; stop
+  done
+  local b
+  for b in '{message:"proxy page"}' '{number:"101",html_url:"x"}' '[]' '"x"'; do
+    sc ".fail=[{match:\"POST /repos/o/r/pulls\",code:201,body:$b}]"; start
+    run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; expect_rc 6; expect_in err "the forge answered 201, but the reply has no pull request number; the PR may exist"; expect_not_in out "http"; stop
+  done
+  sc; start; stop
+  run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; expect_rc 1; expect_in err "nothing was created"
+
   case_ "pr-open: HTTP errors, usage errors"
   sc '.fail=[{match:"POST /repos/o/r/pulls",code:422,message:"head branch does not exist"}]'; start
   run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"
-  expect_rc 1; expect_in err "HTTP 422: head branch does not exist"
+  expect_rc 1; expect_in err "HTTP 422: head branch does not exist; nothing was created"
   stop
+  local c
+  for c in 400 403 404 409; do
+    sc ".fail=[{match:\"POST /repos/o/r/pulls\",code:$c,message:\"no\"}]"; start
+    run pr-open o/r --head feat --base main --title "$title" --body-file "$W/body"; expect_rc 1; expect_in err "nothing was created"; stop
+  done
   sc; start
   run pr-open o/r --head feat --base main --title "$title"; expect_rc 2
   run pr-open o/r --base main --title "$title" --body-file "$W/body"; expect_rc 2
