@@ -200,6 +200,20 @@ g_lib() {
   expect_no_request; [ ! -s "$W/curl.args" ] && ok || bad "curl ran: $(head -c 200 "$W/curl.args")"
   fin
 
+  case_ "BASH_COMPAT=31 or POSIXLY_CORRECT=1 from the caller changes no pattern: http://127a0b0c1:9 is refused, a title ending in (#12) is accepted"
+  local e
+  for e in BASH_COMPAT=31 POSIXLY_CORRECT=1; do
+    sc; start
+    RC=0; cenv "$e" FORGE_URL="http://127a0b0c1:9" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-wait" o/r 7 --sha "${SHA:0:7}" --context x --timeout 0 --interval 1 >"$W/out" 2>"$W/err" || RC=$?
+    expect_rc 2; expect_in err "an http:// forge URL must point to this machine"
+    [ ! -s "$W/curl.args" ] && ok || bad "$e: curl ran: $(head -c 200 "$W/curl.args")"
+    EXTRA_ENV=("$e"); run pr-open o/r --head feat --base main --title "Add thing (#12)" --body-file "$W/body"
+    expect_rc 0; expect_count '^POST /api/v1/repos/o/r/pulls ' 1
+    run pr-open o/r --head feat --base main --title "Add thing (o/r#12)" --body-file "$W/body"; EXTRA_ENV=(X_UNUSED=1)
+    expect_rc 0; expect_count '^POST /api/v1/repos/o/r/pulls ' 2
+    fin
+  done
+
   case_ "the base URL: loopback names over http://, any host over https://, and a path prefix are accepted"
   mkdir -p "$W/bin2"; printf '#!/bin/sh\ncase "$*" in *--version*) echo "curl 8.0.0"; exit 0 ;; esac\nexit 7\n' >"$W/bin2/curl"; chmod +x "$W/bin2/curl"
   for u in "http://localhost:1" "http://LocalHost:1" "http://127.0.0.2:1" "http://127.255.255.254" "http://[::1]:1" "http://127.0.0.1:1/sub" "http://127.0.0.1:1/sub/" "https://forge.example.invalid" "https://forge.example.invalid:8443/sub"; do
@@ -925,6 +939,19 @@ g_merge() {
     M --context "$CTX"; expect_rc 3; expect_in err "final"; expect_no_merge; stop
     sc ".issue_labels[\"7\"]=[{name:$(jq -n --arg t "$t" '$t')}]"; start
     M --context "$CTX"; expect_rc 3; expect_in err "final"; expect_no_merge; stop
+  done
+  fin
+
+  case_ "FUNCNEST from the caller (1 to 6) drops no check: a PR labelled final is refused, with --no-checks and with --context"
+  local fn how
+  for fn in 1 2 3 4 5 6; do
+    for how in --no-checks "--context=$CTX"; do
+      sc '.prs["7"].labels=[{name:"final"}]'; start
+      if [ "$how" = --no-checks ]; then EXTRA_ENV=(FUNCNEST="$fn"); M --no-checks; else EXTRA_ENV=(FUNCNEST="$fn"); M --context "$CTX"; fi
+      EXTRA_ENV=(X_UNUSED=1)
+      expect_rc 3; expect_in err "refused: the PR has the label 'final'; no merge request was sent"; expect_count '^POST ' 0; expect_not_in out "merged"
+      expect_count ' auth=bad$' 0; stop
+    done
   done
   fin
 

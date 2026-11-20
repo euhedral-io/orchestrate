@@ -20,6 +20,11 @@
 #     reply's message field (never headers) and exits 1. API_TOTAL is the reply's X-Total-Count header ("" when
 #     there is none);
 #   - get_statuses: every status of a commit, see there.
+# bash -p still takes FUNCNEST, BASH_COMPAT and POSIXLY_CORRECT from the environment. A low FUNCNEST makes
+# bash drop a whole command that calls too deep (no exit, no trap: a check would be skipped), BASH_COMPAT
+# changes what [[ =~ ]] patterns mean, and posix mode changes more. No function has been called yet; set +o
+# posix also unsets POSIXLY_CORRECT.
+unset -v FUNCNEST BASH_COMPAT; set +o posix
 case $- in *p*) ;; *) echo "${PROG:-forge}: must run under /bin/bash -p" >&2; exit 2 ;; esac
 case $- in *x*) echo "${PROG:-forge}: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
 umask 077
