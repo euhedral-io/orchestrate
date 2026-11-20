@@ -1,0 +1,378 @@
+#!/bin/bash -p
+# Merge a pull request on the forge (Gitea) with a merge commit, after refusing everything unsafe.
+#
+#   pr-merge OWNER/REPO PR --sha FULL_SHA --base BRANCH --message-file FILE [--keep-branch]
+#            (--context C [--context C]... | --no-checks)
+#
+# FULL_SHA is the full 40-hex, lower-case head sha you reviewed; BRANCH is the branch the PR must merge into
+# (required: a PR that was re-pointed after the review is refused). Each --context is the exact name of a
+# commit status that must be "success" now (one read, no waiting; same reading as pr-wait: the newest status by
+# numeric id, requested with sort=leastindex, one row per id, the count checked against the X-Total-Count of
+# the last page, 3 reads 2 s apart at most; a status without a numeric id, of any context, or a count that
+# does not add up, is a refusal).
+# --no-checks says that no status is required; one of the two is mandatory. The merge commit gets the title
+# "Merge branch '<head>' into '<base>'" and the text of FILE as its message; the file is read once, and what
+# was checked is what is sent.
+# It refuses (exit 3, one line saying why, no merge call) in this order:
+#   1 the acting account (GET /user) is forge-admin (any case) or a site administrator, or has no login;
+#   2 the PR is not open, or is already merged;
+#   3 the PR is a draft (title starts with WIP:, [WIP], Draft: or [Draft], any case, or the draft field is
+#     anything but false);
+#   4 the PR's labels (on the PR and on the issue) are not an array of objects with a string name, or one
+#     is "final" (any case, white space trimmed);
+#   5 the PR's head sha is not exactly FULL_SHA;
+#   6 the PR's base branch is not BRANCH;
+#   7 FILE is missing, cannot be read or is empty (white space only), or has an issue reference (#N,
+#     OWNER/REPO#N, !N, OWNER/REPO!N, an issue, pull or merge request URL), a Co-Authored-By: line,
+#     "Generated with [Claude" / "Generated with Claude" or a claude.ai/code/session link;
+#   8 a named context's newest status is not success (or has none);
+#   9 the merge title built from the branch names has such a reference or attribution (a branch called fix-#12);
+#  10 the checks of 2-6 and 8 did not run to their end (a last guard before every merge request).
+# The head branch is deleted by the merge unless --keep-branch. It is kept, with one line on stderr saying
+# why, when the PR's head is not in OWNER/REPO, the branch is protected or is the repository's default
+# branch, or when any of this cannot be read (GET .../branches/<head>, field protected; GET .../repos/OWNER/REPO,
+# field default_branch); the merge itself goes ahead.
+# A 405 whose message says to try again later is retried (5 times, 3 s apart); before every retry the PR
+# is read again, refusals 2-6, 8 and 9 are run again, and the delete decision and the payload are rebuilt (the
+# branch's protection is read again; a PR that has become merged meanwhile is exit 6: this call has no 2xx
+# answer). After the last retry the PR is read once more and the message says whether it is merged and what
+# mergeable says (exit 3; 6 when it is merged; 1 when it cannot be read). Any other 405 (not open, not
+# allowed, checks not successful, ...) is printed and refused, and so is a 409 (the head moved).
+# After a 2xx the PR is read again (up to 6 times, 5 s apart, until it says merged): it must say merged, have
+# a merge commit sha and still have BRANCH as its base; then "merged <sha>" is printed (exit 0). A PR that
+# cannot be read, does not say merged or has no sha is exit 6 with the code the merge request answered; a PR
+# merged into another base (re-pointed between the last check and the merge) is exit 6 with a message in
+# capitals that names the base it was merged into.
+# An answer that is not 2xx, 405 or 409 (403, 404, 500, 502, ...), or no answer (timeout, reset, no status),
+# leaves the outcome open: the forge may have merged before it failed (when it deletes the branch, for one).
+# The PR is read again and the message says "the PR is merged (<sha>)", "the PR is not merged at this read"
+# or that it cannot be read; exit 6 in every case. After a 5xx answer or a curl failure other than 6 and 7,
+# e.g. a timeout or reset (28, 52, 56), the merge may still be running: the PR is read up to 6 times, 5 s
+# apart (the last read about 25 s after the answer), until it says merged; if it never does the message
+# says "not merged at the last read, but the merge may still complete". A read counts only when the reply is
+# an object whose merged field is true or false. Curl exit 6 or 7 (could not resolve, could not connect) on
+# the merge request means it was not sent: exit 1.
+# Exit 6 always means: read the PR before doing anything else; never send the merge again blindly.
+#
+# Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
+# GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
+# must be a regular file of yours with mode 0600 or 0400). Needs jq and curl 7.84 or newer on PATH.
+# Runs under /bin/bash -p, which imports no shell function from the environment and ignores BASH_ENV and
+# SHELLOPTS; started as "bash pr-merge" or "sh pr-merge" it runs itself again that way. Refuses to run under
+# xtrace (bash -x).
+
+# Privileged mode (bash -p): no function is imported from the environment, and BASH_ENV, ENV and SHELLOPTS
+# are ignored. "bash pr-merge" or "sh pr-merge" starts without it, so the script first runs itself again under
+# /bin/bash -p, once: the marker _FORGE_REEXEC stops a second round. Until then no command runs that a
+# function from the environment could replace, save exec and exit; if those return, the expansion of the
+# empty _forge_stop ends the shell (exit 1).
+case $- in
+  *p*) ;;
+  *)
+    case $- in *x*) echo "pr-merge: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
+    # shellcheck disable=SC2093  # the lines after exec run only when it did not happen
+    case ${_FORGE_REEXEC-} in '') _FORGE_REEXEC=1 exec /bin/bash -p -- "$0" "$@" ;; esac
+    _forge_stop=
+    : "${_forge_stop:?pr-merge must run under /bin/bash -p and could not run itself again under it}"
+    ;;
+esac
+unset _FORGE_REEXEC
+set -euo pipefail
+PROG="pr-merge"
+_self=$(readlink -f -- "${BASH_SOURCE[0]}")
+# shellcheck source=forge-lib.sh
+. "${_self%/*}/forge-lib.sh"
+
+sha="" want_base="" msg_file="" keep=0 nochecks=0
+declare -a ctxs=() pos=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage_print "$0"; exit 0 ;;
+    --sha) need_val "$1" $#; sha=$2; shift 2 ;;
+    --base) need_val "$1" $#; want_base=$2; shift 2 ;;
+    --message-file) need_val "$1" $#; msg_file=$2; shift 2 ;;
+    --context) need_val "$1" $#; ctxs+=("$2"); shift 2 ;;
+    --keep-branch) keep=1; shift ;;
+    --no-checks) nochecks=1; shift ;;
+    -*) die 2 "unknown argument: $1" ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+[ "${#pos[@]}" = 2 ] || die 2 "expected OWNER/REPO and the PR number (see --help)"
+repo=${pos[0]} pr=${pos[1]}
+is_repo "$repo" || die 2 "the repo must be OWNER/REPO"
+is_uint "$pr" || die 2 "the PR must be a number"
+[[ $sha =~ ^[0-9a-f]{40}$ ]] || die 2 "--sha must be the full 40-digit lower-case hex sha"
+[ -n "$want_base" ] || die 2 "--base is required: the branch the PR must merge into"
+[ -n "$msg_file" ] || die 2 "--message-file is required"
+if [ "${#ctxs[@]}" = 0 ] && [ "$nochecks" = 0 ]; then die 2 "give at least one --context, or --no-checks to say that no status is required"; fi
+if [ "${#ctxs[@]}" -gt 0 ] && [ "$nochecks" = 1 ]; then die 2 "--context and --no-checks exclude each other"; fi
+retries=5 delay=3   # retries of a 405 "try again later", and the seconds before each
+REREADS=6 reread_delay=5   # reads of the PR after an outcome that may still complete (the first at once), and the seconds between them
+
+sent=0   # 1 once a merge request has been sent
+# 1 once check_pr / check_statuses ran to their last statement; set here, so a value from the environment is
+# never taken, and set to 0 again before every retry's checks
+pr_checked=0 st_checked=0
+refuse() {
+  if [ "$sent" = 0 ]; then echo "$PROG: refused: $*; no merge request was sent" >&2
+  else echo "$PROG: refused: $*; nothing was merged by this call" >&2; fi
+  forge_exit 3
+}
+forge_init
+
+# 1 the acting account: forge-admin in any case, any site admin, or an answer that cannot be read
+api_ok GET /user
+actor=$(jq -r 'if type != "object" or (.login | type) != "string" or .login == "" then "unreadable"
+  elif (.login | ascii_downcase) == "forge-admin" then "forge-admin"
+  elif (.is_admin // false) != false then "admin"
+  else "ok" end' <<<"$API_BODY" 2>/dev/null) || actor=unreadable
+case $actor in
+  ok) ;;
+  forge-admin) refuse "the acting account is forge-admin" ;;
+  admin) refuse "the acting account is a site administrator" ;;
+  *) refuse "cannot tell which account is acting" ;;
+esac
+
+# labels: an array of objects with a string name, else an error; names trimmed and in lower case
+LABELS_JQ='def label_names: if type == "array" and all(.[]; type == "object" and (.name | type) == "string") then [.[].name | gsub("^\\s+|\\s+$"; "") | ascii_downcase] else error("labels") end;'
+
+# check_pr [AGAIN]: read the PR and run refusals 2-6 on it. With AGAIN (a retry) a PR that has become merged
+# exits 6: this call has no 2xx answer, so it does not report success.
+pull="" head="" head_ref="" base_ref="" head_repo=""
+check_pr() {
+  local again=${1:-0} state merged title draft names_pr names_issue rc=0 mc
+  api_ok GET "/repos/$repo/pulls/$pr"
+  pull=$API_BODY
+  jq -e 'type == "object"' <<<"$pull" >/dev/null 2>&1 || die 1 "the reply is not a pull request"
+  state=$(jq -r '.state // ""' <<<"$pull")
+  merged=$(jq -r '.merged // false' <<<"$pull")
+  if [ "$merged" != false ]; then
+    if [ "$again" = 1 ]; then
+      mc=$(jq -r '.merge_commit_sha // "unknown"' <<<"$pull")
+      die 6 "the PR is merged now (merge commit $mc), but no merge answer of this call said so: it was merged by someone else or by an earlier request; read the PR before doing anything else"
+    fi
+    refuse "the PR is already merged"
+  fi
+  [ "$state" = open ] || refuse "the PR is not open (state '$state')"
+  title=$(jq -r '.title // ""' <<<"$pull")
+  draft=$(jq -r 'if .draft == null or .draft == false then "false" else "true" end' <<<"$pull")
+  if has_wip_prefix "$title" || [ "$draft" = true ]; then refuse "the PR is a draft"; fi
+  # labels, read twice (the PR and the issue's own list); any doubt refuses
+  names_pr=$(jq -c "$LABELS_JQ"' .labels | label_names' <<<"$pull" 2>/dev/null) || refuse "the PR's labels cannot be read"
+  api GET "/repos/$repo/issues/$pr/labels"
+  [[ $API_CODE == 2* ]] || refuse "the PR's labels cannot be read (HTTP $API_CODE)"
+  names_issue=$(jq -c "$LABELS_JQ"' label_names' <<<"$API_BODY" 2>/dev/null) || refuse "the PR's labels cannot be read"
+  jq -e -n --argjson a "$names_pr" --argjson b "$names_issue" '($a + $b) | index("final") != null' >/dev/null 2>&1 || rc=$?
+  case $rc in
+    0) refuse "the PR has the label 'final'" ;;
+    1) ;;
+    *) refuse "the PR's labels cannot be read" ;;
+  esac
+  head=$(jq -r '.head.sha // ""' <<<"$pull")
+  [ "$head" = "$sha" ] || refuse "the PR's head is ${head:0:12}, not the reviewed ${sha:0:12}"
+  head_ref=$(jq -r '.head.ref // ""' <<<"$pull")
+  base_ref=$(jq -r '.base.ref // ""' <<<"$pull")
+  { [ -n "$head_ref" ] && [ -n "$base_ref" ]; } || die 1 "the PR has no head or base branch name"
+  [ "$base_ref" = "$want_base" ] || refuse "the PR's base branch is '$base_ref', not the expected '$want_base'"
+  head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pull" 2>/dev/null) || head_repo=""
+  pr_checked=1
+}
+
+# check_statuses: refusal 8, one read of the head commit's statuses
+check_statuses() {
+  local c st rc=0
+  [ "${#ctxs[@]}" -gt 0 ] || return 0
+  get_statuses "$repo" "$head" || rc=$?
+  case $rc in
+    0) ;;
+    1) refuse "$STATUS_ERR" ;;
+    *) die 1 "$STATUS_ERR" ;;
+  esac
+  for c in "${ctxs[@]}"; do
+    st=$(ctx_state "$STATUSES" "$c") || refuse "a status of '$c' has no numeric id, so the newest one cannot be told"
+    [ "$st" = success ] || refuse "the status '$c' is ${st:-missing}, not success"
+  done
+  st_checked=1
+}
+
+# build_payload: decide whether the head branch is deleted, check the merge title, and set PAYLOAD. Run before
+# the first request and again before every retry; nothing of it is kept from an earlier round.
+del=false why="" enc="" dflt="" title="" PAYLOAD="" kept_said=""
+build_payload() {
+  del=false why="" title="Merge branch '$head_ref' into '$base_ref'"
+  # 9 the title is built from the branch names, which may hold what the message may not
+  why=$(printf '%s\n' "$title" | issue_ref_text)
+  [ -z "$why" ] || refuse "the merge title has $why"
+  why=$(printf '%s\n' "$title" | forbidden_text)
+  [ -z "$why" ] || refuse "the merge title: $why"
+  # The head branch is deleted with the merge unless --keep-branch, or unless it is protected, is the
+  # repository's default branch, lives in another repository, or any of that cannot be read: then it is kept
+  # (the merge still goes ahead) and one line on stderr says why.
+  if [ "$keep" = 0 ]; then
+    if [ "${head_repo,,}" != "${repo,,}" ]; then
+      why="its head is not in $repo (or the PR does not say where it is)"
+    else
+      enc=$(jq -rn --arg b "$head_ref" '$b | split("/") | map(@uri) | join("/")')
+      api_raw GET "/repos/$repo/branches/$enc"
+      if [ "$API_RC" != 0 ] || [[ $API_CODE != 2* ]]; then
+        why="the branch cannot be read"
+      else
+        case $(jq -r 'if type == "object" and .protected == false then "no" elif type == "object" and .protected == true then "yes" else "unknown" end' <<<"$API_BODY" 2>/dev/null || echo unknown) in
+          no) ;;
+          yes) why="the branch is protected" ;;
+          *) why="the branch's protection cannot be told" ;;
+        esac
+      fi
+      if [ -z "$why" ]; then
+        api_raw GET "/repos/$repo"
+        if [ "$API_RC" != 0 ] || [[ $API_CODE != 2* ]]; then
+          why="the repository's default branch cannot be read"
+        else
+          dflt=$(jq -r 'if type == "object" and (.default_branch | type) == "string" then .default_branch else "" end' <<<"$API_BODY" 2>/dev/null || true)
+          if [ -z "$dflt" ]; then why="the repository's default branch cannot be told"
+          elif [ "$dflt" = "$head_ref" ]; then why="it is the repository's default branch"; fi
+        fi
+      fi
+    fi
+    if [ -z "$why" ]; then del=true
+    elif [ "$why" != "$kept_said" ]; then echo "$PROG: the head branch '$head_ref' is kept: $why" >&2; kept_said=$why; fi
+  fi
+  PAYLOAD=$(jq -n -c --arg t "$title" --arg m "$msg" --arg s "$sha" --argjson d "$del" \
+    '{do: "merge", merge_title_field: $t, merge_message_field: $m, head_commit_id: $s, delete_branch_after_merge: $d}')
+}
+
+# 2-6 the pull request itself
+check_pr
+
+# 7 the message: read once; what is checked is what is sent (the trailing newlines are kept)
+[ -f "$msg_file" ] && [ -r "$msg_file" ] || refuse "the message file is missing"
+msg=$(cat -- "$msg_file" && printf x) || refuse "the message file cannot be read"
+msg=${msg%x}
+[ -n "$(printf '%s' "$msg" | tr -d '[:space:]')" ] || refuse "the message file is empty"
+why=$(printf '%s' "$msg" | issue_ref_text)
+[ -z "$why" ] || refuse "the message has $why"
+why=$(printf '%s' "$msg" | forbidden_text)
+[ -z "$why" ] || refuse "the message: $why"
+
+# 8 the statuses
+check_statuses
+
+build_payload
+
+# read_merged: read the PR once more. PR_MERGED is true or false when the reply is an object whose merged field
+# is a boolean, else "" with PR_READ_ERR saying why; PR_BODY is the reply.
+PR_MERGED="" PR_READ_ERR="" PR_BODY=""
+read_merged() {
+  api_raw GET "/repos/$repo/pulls/$pr"
+  PR_BODY=$API_BODY PR_MERGED=""
+  PR_READ_ERR=$(api_error_text)
+  [ -z "$PR_READ_ERR" ] || return 0
+  PR_MERGED=$(jq -r 'if type == "object" and (.merged | type) == "boolean" then (.merged | tostring) else "" end' <<<"$PR_BODY" 2>/dev/null) || PR_MERGED=""
+  [ -n "$PR_MERGED" ] || PR_READ_ERR="the reply is not a pull request with a true or false merged field"
+}
+
+# open_outcome DESCRIPTION UNCERTAIN: the merge request was sent and ended in something that is no 2xx, no 405
+# and no 409, or in no answer. The PR is read again (UNCERTAIN=1: up to REREADS times, reread_delay apart, while it
+# does not say merged) and the script ends with exit 6 and a message that says merged (<sha>), not merged at the
+# read, or that the PR cannot be read.
+open_outcome() {
+  local what=$1 uncertain=$2 n=0 mc="" reads=1
+  [ "$uncertain" = 1 ] && reads=$REREADS
+  while :; do
+    n=$((n + 1))
+    read_merged
+    if [ "$PR_MERGED" = true ]; then
+      mc=$(jq -r '.merge_commit_sha // "unknown"' <<<"$PR_BODY")
+      die 6 "$what; the PR is merged ($mc), but no answer of this call said so: read the PR before doing anything else"
+    elif [ "$n" -ge "$reads" ]; then
+      if [ -z "$PR_MERGED" ]; then
+        die 6 "$what, and the PR cannot be read again ($PR_READ_ERR): the outcome is unknown; read the PR before doing anything else"
+      elif [ "$uncertain" = 1 ]; then
+        die 6 "$what; the PR is not merged at the last read ($n reads), but the merge may still complete: read the PR again before doing anything else"
+      fi
+      die 6 "$what; the PR is not merged at this read: read the PR again before doing anything else"
+    fi
+    sleep "$reread_delay"
+  done
+}
+
+attempt=0
+while :; do
+  # The checks must have run to their end. Builtins only, so nothing here can be skipped the way a function
+  # call can be.
+  if [ "$pr_checked" != 1 ] || { [ "$nochecks" = 0 ] && [ "$st_checked" != 1 ]; }; then
+    if [ "$sent" = 0 ]; then echo "$PROG: refused: the checks did not complete; no merge request was sent" >&2
+    else echo "$PROG: refused: the checks did not complete; nothing was merged by this call" >&2; fi
+    _FORGE_DONE=1; exit 3
+  fi
+  sent=1 FORGE_FAIL_CODE=6
+  api_raw POST "/repos/$repo/pulls/$pr/merge" "$PAYLOAD"
+  if [ "$API_RC" != 0 ]; then
+    case $API_RC in
+      # could not resolve the host, could not connect: the request never left this machine
+      6|7) die 1 "cannot send the merge request (curl exit $API_RC); this request was not sent" ;;
+      *) open_outcome "the merge request failed (curl exit $API_RC)" 1 ;;
+    esac
+  fi
+  [[ $API_CODE =~ ^[0-9]{3}$ ]] || open_outcome "the forge sent no HTTP status for the merge request" 1
+  [[ $API_CODE == 405 ]] || break
+  msg_405=$(api_message)
+  if [[ $msg_405 == *"try again later"* || $API_BODY == *"try again later"* ]]; then
+    if [ "$attempt" -lt "$retries" ]; then
+      attempt=$((attempt + 1))
+      sleep "$delay"
+      pr_checked=0 st_checked=0
+      FORGE_DIE_NOTE="$attempt merge request(s) were sent and every one was answered 405 \"try again later\""
+      check_pr 1
+      check_statuses
+      build_payload
+      FORGE_DIE_NOTE=""
+      continue
+    fi
+    # the retries are used up: what does the PR say now?
+    read_merged
+    [ -n "$PR_MERGED" ] || die 1 "HTTP 405 after $attempt retries, and the PR cannot be read again ($PR_READ_ERR); every merge request was answered 405"
+    now=$(jq -r 'if .merged then "merged (merge commit \(.merge_commit_sha // "unknown"))" else "not merged" end + ", mergeable: " + (if .mergeable == null then "unknown" else (.mergeable | tostring) end)' <<<"$PR_BODY")
+    if [ "$PR_MERGED" = true ]; then
+      die 6 "HTTP 405 after $attempt retries, and the PR is $now now, but no merge answer of this call said so: read the PR before doing anything else"
+    fi
+    echo "$PROG: refused: HTTP 405: ${msg_405:-no message in the reply}; after $attempt retries the PR is $now" >&2
+    forge_exit 3
+  fi
+  echo "$PROG: refused: HTTP 405: ${msg_405:-no message in the reply}" >&2
+  forge_exit 3
+done
+if [[ $API_CODE == 409 ]]; then
+  echo "$PROG: refused: HTTP 409: $(api_message || true) (the head moved, or the forge refuses the merge); nothing was merged" >&2
+  forge_exit 3
+fi
+if [[ $API_CODE != 2* ]]; then
+  what="HTTP $API_CODE: $(api_message || true)"
+  case $API_CODE in
+    5*) open_outcome "$what" 1 ;;
+    *) open_outcome "$what" 0 ;;
+  esac
+fi
+
+# a 2xx: the PR must say merged, with a merge commit, into BRANCH (read up to REREADS times, as above)
+code=$API_CODE n=0
+while :; do
+  n=$((n + 1))
+  read_merged
+  [ "$PR_MERGED" != true ] || break
+  if [ "$n" -ge "$REREADS" ]; then
+    if [ -z "$PR_MERGED" ]; then
+      die 6 "the merge request answered $code, and the PR cannot be read again ($PR_READ_ERR, $n reads): read the PR before doing anything else"
+    fi
+    die 6 "the merge request answered $code, but the PR does not say merged ($n reads): read the PR before doing anything else"
+  fi
+  sleep "$reread_delay"
+done
+mc=$(jq -r 'if (.merge_commit_sha | type) == "string" then .merge_commit_sha else "" end' <<<"$PR_BODY")
+[ -n "$mc" ] || die 6 "the merge request answered $code and the PR says merged, but it has no merge commit sha: read the PR before doing anything else"
+now_base=$(jq -r 'if (.base.ref | type) == "string" then .base.ref else "" end' <<<"$PR_BODY")
+if [ "$now_base" != "$want_base" ]; then
+  die 6 "THE PR WAS MERGED INTO '${now_base:-an unknown branch}', NOT INTO '$want_base' (merge commit $mc): it was re-pointed after the last check; repair that branch before doing anything else"
+fi
+printf 'merged %s\n' "$mc"

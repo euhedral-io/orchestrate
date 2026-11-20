@@ -1,0 +1,174 @@
+#!/bin/bash -p
+# Save the logs of the failed jobs of a workflow run on the forge (Gitea) and show their last lines.
+#
+#   job-log OWNER/REPO RUN_ID --out DIR [--job NAME] [--tail N]
+#   job-log OWNER/REPO --sha FULL_SHA --out DIR [--job NAME] [--tail N]
+#
+# RUN_ID is the run's id (the number in the API, GET .../actions/runs/{run}). With --sha (the full
+# 40-hex sha) the newest run of that commit is taken (the runs list filtered by head_sha, highest id).
+# Every failed job (conclusion failure or timed_out) is written to DIR/<run-id>-<job name>.log, with
+# every character outside A-Z a-z 0-9 . _ - replaced by _ (an empty name becomes "job"). Jobs whose safe
+# names are equal get DIR/<run-id>-<safe name>-<job id>.log; if even that would give two jobs one name (a
+# job literally called "a_b-31"), every file of the run is DIR/<run-id>-<job id>-<safe name>.log, which
+# cannot clash.
+# The whole set of names is checked before anything is written, so no file of a run overwrites another file
+# of the same run. --job NAME takes every job of that exact name whatever its conclusion. The last N lines
+# (default 60) of each log are printed under a line "== <path> ==".
+# DIR is created when it is missing. It is first written out in its plain absolute form (realpath -ms: a
+# trailing "/", "/." and "//" are dropped, "." and ".." are resolved by name, links are not followed); that
+# form is what the "== <path> ==" lines print. DIR itself, and each file to be written in it, is refused when
+# it is a symbolic link, and so is a DIR that is no directory or a file that is no regular file (exit 1, the
+# path is named, nothing is written). Only that last component is checked for a link:
+# a link in a directory above it (DIR=a/link/sub) is followed, so give a DIR whose parents you trust. A job
+# name cannot add a path component: every character outside A-Z a-z 0-9 . _ - is replaced, so no "/" is left,
+# and every file name starts with "<run-id>-".
+# A regular file of an earlier run with the same name is overwritten. Each log is downloaded to
+# <file>.part and renamed when the download is complete, so a log is whole or not there; the .part file is
+# removed on every exit but a SIGKILL (on TERM or INT during a download, once curl has ended).
+# A job whose log cannot be fetched (a network error or an HTTP error, the same for both), or a job whose id
+# is no number (it is skipped, as its log cannot be asked for), does not stop the others: every other job is
+# tried, the logs that could be read are written and shown, and then the script exits 1 and names every job
+# that was skipped or failed.
+#
+# Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
+# GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
+# must be a regular file of yours with mode 0600 or 0400). Needs jq and curl 7.84 or newer on PATH.
+# Runs under /bin/bash -p, which imports no shell function from the environment and ignores BASH_ENV and
+# SHELLOPTS; started as "bash job-log" or "sh job-log" it runs itself again that way. Refuses to run under
+# xtrace (bash -x).
+
+# Privileged mode (bash -p): no function is imported from the environment, and BASH_ENV, ENV and SHELLOPTS
+# are ignored. "bash job-log" or "sh job-log" starts without it, so the script first runs itself again under
+# /bin/bash -p, once: the marker _FORGE_REEXEC stops a second round. Until then no command runs that a
+# function from the environment could replace, save exec and exit; if those return, the expansion of the
+# empty _forge_stop ends the shell (exit 1).
+case $- in
+  *p*) ;;
+  *)
+    case $- in *x*) echo "job-log: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
+    # shellcheck disable=SC2093  # the lines after exec run only when it did not happen
+    case ${_FORGE_REEXEC-} in '') _FORGE_REEXEC=1 exec /bin/bash -p -- "$0" "$@" ;; esac
+    _forge_stop=
+    : "${_forge_stop:?job-log must run under /bin/bash -p and could not run itself again under it}"
+    ;;
+esac
+unset _FORGE_REEXEC
+set -euo pipefail
+PROG="job-log"
+_self=$(readlink -f -- "${BASH_SOURCE[0]}")
+# shellcheck source=forge-lib.sh
+. "${_self%/*}/forge-lib.sh"
+
+sha="" out="" job="" tail_n=60
+declare -a pos=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage_print "$0"; exit 0 ;;
+    --sha) need_val "$1" $#; sha=$2; shift 2 ;;
+    --out) need_val "$1" $#; out=$2; shift 2 ;;
+    --job) need_val "$1" $#; job=$2; shift 2 ;;
+    --tail) need_val "$1" $#; tail_n=$2; shift 2 ;;
+    -*) die 2 "unknown argument: $1" ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+[ "${#pos[@]}" -ge 1 ] || die 2 "expected OWNER/REPO (see --help)"
+repo=${pos[0]}
+is_repo "$repo" || die 2 "the repo must be OWNER/REPO"
+run=""
+if [ -n "$sha" ]; then
+  [ "${#pos[@]}" = 1 ] || die 2 "give a run id or --sha, not both"
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || die 2 "--sha must be the full 40-digit lower-case hex sha"
+else
+  [ "${#pos[@]}" = 2 ] || die 2 "give a run id or --sha"
+  run=${pos[1]}
+  is_uint "$run" || die 2 "the run id must be a number"
+fi
+[ -n "$out" ] || die 2 "--out is required"
+is_uint "$tail_n" || die 2 "--tail must be a whole number"
+
+forge_init
+
+if [ -z "$run" ]; then
+  runs=$(get_all "/repos/$repo/actions/runs?head_sha=$sha" '.workflow_runs')
+  run=$(jq -r --arg s "$sha" '[.[] | select(.head_sha == $s)] | sort_by(.id) | last | (.id // "")' <<<"$runs")
+  [ -n "$run" ] || die 1 "no workflow run found for $sha"
+  is_uint "$run" || die 1 "the forge gave a run id that is no number"
+  echo "run $run is the newest run of $sha"
+else
+  api_ok GET "/repos/$repo/actions/runs/$run"
+fi
+jobs=$(get_all "/repos/$repo/actions/runs/$run/jobs" '.jobs')
+if [ -n "$job" ]; then
+  picked=$(jq -c --arg n "$job" '[.[] | select(.name == $n)]' <<<"$jobs")
+  what="no job named '$job' in run $run"
+else
+  picked=$(jq -c '[.[] | select(.conclusion == "failure" or .conclusion == "timed_out")]' <<<"$jobs")
+  what="run $run has no failed job"
+fi
+[ "$(jq 'length' <<<"$picked")" != 0 ] || die 1 "$what"
+out=$(realpath -ms -- "$out")   # "link/", "link//" and "link/." are the link
+[ ! -L "$out" ] || die 1 "refusing to write through a symbolic link: $out"
+[ ! -e "$out" ] || [ -d "$out" ] || die 1 "$out exists and is not a directory"
+
+# the final names of the whole set, checked before anything is written
+declare -a ids=() names=() files=() jobnames=() failed=()
+while IFS=$'\t' read -r id name; do
+  if ! is_uint "$id"; then
+    echo "$PROG: job '$name' is skipped: its id is no number" >&2
+    failed+=("'$name' (no numeric id)")
+    continue
+  fi
+  safe=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')
+  [ -n "$safe" ] || safe=job
+  ids+=("$id"); names+=("$safe"); jobnames+=("$name")
+done < <(jq -r '.[] | [.id, .name] | @tsv' <<<"$picked")
+[ "${#ids[@]}" -gt 0 ] || die 1 "no job has a numeric id"
+# distinct_files MODE: fills files[]; MODE plain: jobs with equal safe names get the id appended; MODE ids:
+# every name starts with the id. Fails when two names are still equal.
+distinct_files() {
+  local mode=$1 i
+  declare -A seen=()
+  files=()
+  for i in "${!ids[@]}"; do seen[${names[$i]}]=$((${seen[${names[$i]}]:-0} + 1)); done
+  for i in "${!ids[@]}"; do
+    if [ "$mode" = ids ]; then files+=("$out/$run-${ids[$i]}-${names[$i]}.log")
+    elif [ "${seen[${names[$i]}]}" -gt 1 ]; then files+=("$out/$run-${names[$i]}-${ids[$i]}.log")
+    else files+=("$out/$run-${names[$i]}.log"); fi
+  done
+  [ -z "$(printf '%s\0' "${files[@]}" | sort -z | uniq -zd | head -c 1)" ]
+}
+distinct_files plain || distinct_files ids || die 1 "cannot find distinct names for the logs"
+for f in "${files[@]}"; do
+  [ ! -L "$f" ] || die 1 "refusing to write through a symbolic link: $f"
+  [ ! -e "$f" ] || [ -f "$f" ] || die 1 "$f exists and is not a regular file"
+done
+mkdir -p "$out"
+
+written=0
+part=""
+# remove a .part left by an exit during a download, then map the exit code as forge-lib.sh does
+on_exit() { local rc=$?; [ -z "$part" ] || rm -f -- "$part" || true; forge_on_exit "$rc"; }
+trap on_exit EXIT
+trap 'forge_exit 130' INT
+trap 'forge_exit 143' TERM
+for i in "${!ids[@]}"; do
+  id=${ids[$i]} file=${files[$i]} part="${files[$i]}.part"
+  rm -f -- "$part"
+  why=""
+  api_download "/repos/$repo/actions/jobs/$id/logs" "$part"
+  why=$(api_error_text)
+  if [ -n "$why" ]; then
+    rm -f -- "$part"; part=""
+    echo "$PROG: job '${jobnames[$i]}' ($id): $why" >&2
+    failed+=("'${jobnames[$i]}' ($id)")
+    continue
+  fi
+  mv -f -- "$part" "$file"; part=""
+  written=$((written + 1))
+  echo "== $file =="
+  tail -n "$tail_n" "$file"
+done
+if [ "${#failed[@]}" -gt 0 ]; then
+  die 1 "the log of ${#failed[@]} job(s) could not be fetched: $(printf '%s, ' "${failed[@]}" | sed 's/, $//')$([ "$written" = 0 ] || echo "; $written other log(s) were written")"
+fi
