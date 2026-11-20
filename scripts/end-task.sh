@@ -34,6 +34,8 @@ recent() { [ -n "$(find "$1" -maxdepth 3 -mmin -60 -print -quit 2>/dev/null)" ];
 for d in "$ORCH_TARGETS"/*; do
   [ -d "$d" ] || continue; n=$(basename "$d")
   { live "$n" || live "${n#review-}"; } && continue
+  # A comparison's frozen builds (a paired gate's arms) are written once and read for hours: they carry a .orch-keep file.
+  if [ -e "$d/.orch-keep" ]; then echo "kept $d: marked .orch-keep"; continue; fi
   if recent "$d"; then echo "kept $d: written in the last hour"; continue; fi
   gone "$d"
 done
