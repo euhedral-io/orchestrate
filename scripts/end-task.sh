@@ -3,12 +3,30 @@
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"; orch_load
 task=${1:?task name}; wt=$ORCH_WORKTREES/$task
+gone() { printf '%s  %s\n' "$(du -sh "$1" | cut -f1)" "$1"; chmod -R u+w "$1" 2>/dev/null || true; rm -rf "$1"; }
+# Bazel (forge build/CONTRACTS.md, C9): each workspace has its own server and output base under the machine rc's
+# output user root (<root>/<md5 of the workspace's real path>), which names the workspace in DO_NOT_BUILD_HERE.
+bazel_root=$(sed -n 's/^startup --output_user_root=//p' "$HOME/.bazelrc" 2>/dev/null | tail -1)
+bazel_base=""
 if [ -e "$wt" ]; then
   dirty=$(git -C "$wt" status --short | grep -vc '^??' || true)
   [ "$dirty" = 0 ] || { echo "worktree $wt has $dirty uncommitted changes; not removing" >&2; exit 1; }
+  if [ -n "$bazel_root" ] && { [ -e "$wt/MODULE.bazel" ] || [ -e "$wt/REPO.bazel" ]; }; then
+    bazel_base=$bazel_root/$(cd "$wt" && pwd -P | tr -d '\n' | md5sum | cut -c1-32)
+    if [ -d "$bazel_base/server" ]; then (cd "$wt" && bazel shutdown >/dev/null 2>&1) && echo "stopped the bazel server of $wt"; fi
+  fi
   git -C "$ORCH_REPO" worktree remove "$wt" && echo "removed worktree $wt"
 fi
-gone() { printf '%s  %s\n' "$(du -sh "$1" | cut -f1)" "$1"; rm -rf "$1"; }
+if [ -n "$bazel_base" ] && [ -d "$bazel_base" ]; then gone "$bazel_base"; fi
+# Output bases of any workspace that no longer exists (worktrees removed by hand, review worktrees in scratch).
+if [ -n "$bazel_root" ] && [ -d "$bazel_root" ]; then
+  for m in "$bazel_root"/*/DO_NOT_BUILD_HERE; do
+    [ -f "$m" ] || continue; ws=$(head -1 "$m"); b=$(dirname "$m")
+    { [ -n "$ws" ] && [ ! -d "$ws" ]; } || continue
+    if [ -f "$b/server/server.pid.txt" ]; then kill "$(cat "$b/server/server.pid.txt")" 2>/dev/null && sleep 2 || true; fi
+    gone "$b"
+  done
+fi
 [ -e "$ORCH_WORK/$task" ] && gone "$ORCH_WORK/$task"
 # Build targets: the task's own and every <task>-* beside it (revert copies, base builds), unless the name
 # belongs to another live task (its worktree is still there, e.g. ending "attn" keeps "attn-next-main").
