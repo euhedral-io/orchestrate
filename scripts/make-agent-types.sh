@@ -97,7 +97,7 @@ cat > "$out/orch-runner.md" <<EOT
 ---
 name: orch-runner
 description: Work on a small model from a brief - gate, test, measurement and benchmark runs with the numbers reported, digests of logs or transcripts, issue bookkeeping, mechanical changes (a rename, a doc or comment fix, a constant, a script), and small contained changes with clear tests (one component and file area, a test that fails on the old code). Not for design choices, cross-component work or concurrency. The brief ends with the project's rules.
-tools: Read, Edit, Write, Bash, Monitor, TaskStop, ToolSearch, SubagentHandback$mcp_tools
+tools: Read, Edit, Write, Bash, Monitor, TaskStop, ToolSearch, LSP, SubagentHandback$mcp_tools
 model: $light_model${light_effort:+
 effort: $light_effort}
 autoCompactWindow: $window
