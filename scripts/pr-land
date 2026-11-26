@@ -2,7 +2,7 @@
 # Land a pull request: merge the base into it, run CI on that exact head, and merge only if CI is green.
 #
 #   pr-land OWNER/REPO PR --base BRANCH --message-file FILE (--context C [--context C]... | --contexts-file F)
-#           [--label land] [--attempts N] [--timeout S] [--interval S] [--keep-branch]
+#           --require-success C [--require-success C]... [--label land] [--attempts N] [--timeout S] [--interval S] [--keep-branch]
 #
 # For repositories whose CI starts when a label is added to the PR (not on every push). One land at a time per
 # repository: a lock file under ${XDG_STATE_HOME:-~/.local/state}/orchestrate/ is held (flock) from the first
@@ -11,6 +11,10 @@
 # of a commit status that must be green on the tested head (one per line in F, blank lines and lines starting
 # with # skipped; both options may be used together; at least one context is required). --label is the label
 # whose addition starts CI (default land); it must exist in the repository exactly once.
+# --require-success C (repeatable, at least one is required) names a sentinel context: a job that always runs in a
+# land run and is skipped in every other run. Its newest status newer than step 3's baseline must be "success"; a
+# "skipped" one aborts like a red, so a run in which every job was skipped (the label event not understood, or a
+# run for another label) can never merge with no CI. It is also waited for like any --context.
 # Steps, in order (pr-wait's reading rules for the statuses, pr-merge's checks for the merge):
 #   1 read the PR (open, not merged, base BRANCH) and the base branch's head sha B;
 #   2 merge the base into the PR branch (POST .../pulls/N/update, style merge). A conflict (409) aborts with one
@@ -69,13 +73,14 @@ _dir=${_self%/*}
 . "$_dir/forge-lib.sh"
 
 base="" msg_file="" ctx_file="" label=land attempts=3 timeout=3600 interval=20 keep=0
-declare -a ctxs=() pos=()
+declare -a ctxs=() pos=() reqs=()
 while [ $# -gt 0 ]; do
   case $1 in
     -h|--help) sed -n '2,${/^#/!q;s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
     --base) need_val "$1" $#; base=$2; shift 2 ;;
     --message-file) need_val "$1" $#; msg_file=$2; shift 2 ;;
     --context) need_val "$1" $#; ctxs+=("$2"); shift 2 ;;
+    --require-success) need_val "$1" $#; reqs+=("$2"); shift 2 ;;
     --contexts-file) need_val "$1" $#; ctx_file=$2; shift 2 ;;
     --label) need_val "$1" $#; label=$2; shift 2 ;;
     --attempts) need_val "$1" $#; attempts=$2; shift 2 ;;
@@ -105,6 +110,8 @@ if [ -n "$ctx_file" ]; then
     ctxs+=("$line")
   done <"$ctx_file"
 fi
+[ "${#reqs[@]}" -ge 1 ] || die 2 "at least one --require-success context is required (a job that is skipped unless this is a land run)"
+for c in "${reqs[@]}"; do have=0; for x in "${ctxs[@]}"; do [ "$x" != "$c" ] || have=1; done; [ "$have" = 1 ] || ctxs+=("$c"); done
 [ "${#ctxs[@]}" -ge 1 ] || die 2 "at least one context is required (--context or --contexts-file)"
 type -P flock >/dev/null || die 2 "flock not found on PATH"
 
@@ -239,6 +246,13 @@ while :; do
     4) report_reds; abort "CI did not finish on ${head:0:12} within ${timeout}s" ;;
     *) abort "waiting for CI on ${head:0:12} failed (pr-wait exit $wrc)" ;;
   esac
+
+  # fail closed: the sentinel(s) must be success, not skipped, on a status newer than the baseline
+  get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
+  for c in "${reqs[@]}"; do
+    rs=$(jq -r --arg c "$c" --argjson n "$baseline" '[.[] | select(.context == $c and .id > $n)] | sort_by(.id) | last | .status // "none"' <<<"$STATUSES")
+    [ "$rs" = success ] || { echo "$PROG:   $c: $rs (required: success, so this was not a land run)" >&2; abort "the required context '$c' is not success on ${head:0:12}"; }
+  done
 
   b2=$(base_sha)
   if [ "$b2" != "$b0" ]; then remove_label; continue; fi

@@ -50,7 +50,9 @@ done < <(compgen -e)
   && [ -d "$W" ] && [ ! -L "$W" ] && [ -O "$W" ] || { echo "run.sh: FORGE_SUITE_W, HOME or TMPDIR is not what the first run set" >&2; exit 2; }
 [ -z "$(declare -F)" ] || { echo "run.sh: a shell function came from the environment" >&2; exit 2; }
 unset FORGE_SUITE_W _bad _n
-PATH0=$PATH
+# /usr/bin and /bin first: a mise shim for jq run under the suite's fake HOME can exec the jq shim again for ever
+PATH0=/usr/bin:/bin:$PATH
+PATH=$PATH0
 here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 SCRIPTS=$FORGE_SCRIPTS_DIR
 STUB_PID=""
@@ -1616,7 +1618,7 @@ LBASE='{user:"agents",
               "2":{statuses_by_sha:{($s3):[{id:3,context:$ctx,status:"success"}]}}}}'
 # lsc FILTER: the land scenario with a jq filter applied
 lsc() { jq -n --arg sha "$SHA" --arg ctx "$CTX" --arg ctx2 "$CTX2" --arg s2 "$SHA2" --arg s3 "$SHA3" --arg b1 "$B1" --arg b2 "$B2" --arg b3 "$B3" --arg b4 "$B4" "$LBASE | ${1:-.}" >"$W/scn.json"; }
-L() { run pr-land o/r 7 --base main --message-file "$W/msg" --interval 1 "$@"; }
+L() { run pr-land o/r 7 --base main --message-file "$W/msg" --interval 1 --require-success "$CTX" "$@"; }
 LC() { L --context "$CTX" "$@"; }
 # line_of PATTERN: the number of the first request line that matches; expect_order A B: A is requested before B
 line_of() { grep -nE -- "$1" "$W/log" 2>/dev/null | head -n 1 | cut -d: -f1; }
@@ -1701,6 +1703,27 @@ g_land() {
   expect_order "$PATCH7" "$MERGE7"; expect_order "$LADD" "$PATCH7"
   fin
 
+  case_ "pr-land: every context skipped (a run that was not a land run) aborts: no merge, label removed"
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"skipped"},{id:3,context:$ctx2,status:"skipped"}]'; start
+  LC --context "$CTX2"; expect_rc 1; expect_in err "the required context '$CTX' is not success"; expect_in err "$CTX: skipped"
+  expect_count "$MERGE7" 0; expect_count "$LDEL" 1; expect_count "$PATCH7" 0
+  fin
+
+  case_ "pr-land: the sentinel skipped with the rest green aborts"
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"skipped"},{id:3,context:$ctx2,status:"success"}]'; start
+  LC --context "$CTX2"; expect_rc 1; expect_in err "the required context '$CTX' is not success"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  fin
+
+  case_ "pr-land: the sentinel success with the rest skipped merges"
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx2,status:"skipped"}]'; start
+  LC --context "$CTX2"; expect_rc 0; expect_in out "merged $MC"; expect_count "$MERGE7" 1
+  fin
+
+  case_ "pr-land: a sentinel success older than the run (before the baseline) does not count"
+  lsc '.update_head=[$sha] | .statuses_by_sha[$sha]=[{id:1,context:$ctx,status:"success"}] | .after_label["1"].statuses_by_sha[$sha]=[{id:1,context:$ctx,status:"success"},{id:2,context:$ctx2,status:"success"}]'; start
+  LC --context "$CTX2" --timeout 0; expect_rc 1; expect_in err "did not finish"; expect_count "$MERGE7" 0
+  fin
+
   case_ "pr-land: contexts from a file (comments and blank lines skipped)"
   printf '# the contexts\n\n%s\n%s\n' "$CTX" "$CTX2" >"$W/ctxs"
   lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx2,status:"success"}]'; start
@@ -1741,9 +1764,9 @@ g_land() {
 
   case_ "pr-land: usage errors send nothing"
   lsc; start
-  run pr-land o/r 7 --base main --message-file "$W/msg"; expect_rc 2; expect_in err "at least one context"
-  run pr-land o/r 7 --message-file "$W/msg" --context x; expect_rc 2; expect_in err "--base is required"
-  run pr-land o/r 7 --base main --context x; expect_rc 2; expect_in err "--message-file is required"
+  run pr-land o/r 7 --base main --message-file "$W/msg"; expect_rc 2; expect_in err "at least one --require-success"
+  run pr-land o/r 7 --message-file "$W/msg" --context x --require-success x; expect_rc 2; expect_in err "--base is required"
+  run pr-land o/r 7 --base main --context x --require-success x; expect_rc 2; expect_in err "--message-file is required"
   LC --attempts 0; expect_rc 2; expect_in err "--attempts"
   LC --timeout x; expect_rc 2
   run pr-land o/r 7 --base main --message-file "$W/msg" --contexts-file "$W/none"; expect_rc 2; expect_in err "contexts file"
@@ -1757,7 +1780,7 @@ g_land() {
   pid=$!
   timeout 10 bash -c 'until [ -e "$1" ]; do read -r -t 0.05 _ <> <(:) || true; done' _ "$W/held" || bad "the test could not take the lock"
   RC=0
-  ( cenv FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-land" o/r 7 --base main --message-file "$W/msg" --interval 1 --context "$CTX" >"$W/out" 2>"$W/err" ) &
+  ( cenv FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-land" o/r 7 --base main --message-file "$W/msg" --interval 1 --context "$CTX" --require-success "$CTX" >"$W/out" 2>"$W/err" ) &
   local lpid=$!
   # pr-land says it waits before it blocks: read that line (a hang guard of 10 s), never a timer
   timeout 10 tail -n +1 -F "$W/err" 2>/dev/null | grep -m1 -q "holds the lock; waiting" && ok || bad "pr-land did not say it waits for the lock"
