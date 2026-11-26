@@ -1,0 +1,265 @@
+#!/bin/bash -p
+# Land a pull request: merge the base into it, run CI on that exact head, and merge only if CI is green.
+#
+#   pr-land OWNER/REPO PR --base BRANCH --message-file FILE (--context C [--context C]... | --contexts-file F)
+#           [--label land] [--attempts N] [--timeout S] [--interval S] [--keep-branch]
+#
+# For repositories whose CI starts when a label is added to the PR (not on every push). One land at a time per
+# repository: a lock file under ${XDG_STATE_HOME:-~/.local/state}/orchestrate/ is held (flock) from the first
+# read to the end; a second pr-land on the same repository prints one line and waits for it.
+# BRANCH is the base the PR must merge into; FILE is pr-merge's message file; each --context is the exact name
+# of a commit status that must be green on the tested head (one per line in F, blank lines and lines starting
+# with # skipped; both options may be used together; at least one context is required). --label is the label
+# whose addition starts CI (default land); it must exist in the repository exactly once.
+# Steps, in order (pr-wait's reading rules for the statuses, pr-merge's checks for the merge):
+#   1 read the PR (open, not merged, base BRANCH) and the base branch's head sha B;
+#   2 merge the base into the PR branch (POST .../pulls/N/update, style merge). A conflict (409) aborts with one
+#     line and nothing else changed; "already up to date" is fine;
+#   3 read the new head sha H and the newest status id that H already has (statuses of earlier runs on H are not
+#     this run's);
+#   4 remove the label when the PR has it, then add it (the removal makes the add a new event);
+#   5 pr-wait on H with every context, --allow-skipped (a job that its `if:` turned off reports "skipped", which
+#     counts as success), --after-id (only statuses newer than step 3's count), --timeout (default 3600) and
+#     --interval (default 20);
+#   6 green: if the base branch's head is not B any more, remove the label and start again from step 1 (at most
+#     --attempts passes in all, default 3; then abort); otherwise drop the draft mark (a title prefix WIP:, [WIP],
+#     Draft: or [Draft]) and run pr-merge --sha H with the same contexts and --allow-skipped.
+#     pr-merge's exit code and output are the result: 0 and "merged <sha>" when it merged.
+# Red, cancelled, timed out, or any error at steps 2 to 6: the label is removed, the PR stays open, a draft mark
+# that pr-land took off is put back (the title as it was), and the exit code is 1 with one line "aborted: ..."
+# and, for a context that is not green, "  <context>: <state> <target url>" (a run that was cancelled leaves
+# failure or pending statuses: failure is red at once, pending ends at the timeout; both abort). There is no retry of a red
+# run. There is no merge path but pr-merge, with --sha H, so nothing merges unless every context is success
+# (or skipped) on the head that was tested.
+# A conflict or a refusal before step 4 changes nothing. Statuses are read by numeric id and the newest per
+# context counts. Residual risk: a run for some other label that skips every job reports "skipped" statuses; one
+# that arrives on H after step 3 would read as green. The repository's workflow therefore keeps another label's
+# run out of the land run's statuses (its own concurrency group) and only pr-land adds the land label.
+#
+# Exit codes:
+#   0  landed ("merged <sha>" on stdout, from pr-merge)
+#   1  aborted: the PR was not merged by this call and is open (conflict, red, cancelled, timeout, the base moved
+#      --attempts times, pr-merge refused, an HTTP or network error); the label is off again
+#   2  usage error; a refused argument, token file or forge URL; jq, curl or flock missing; xtrace
+#   3  refused before anything changed: the PR is not open, is merged, has another base, or the label is unknown
+#   6  pr-merge sent a merge request and the outcome is open (its exit 6, 124 or 128+): read the PR before doing
+#      anything else; nothing was cleaned up
+#
+# Environment: as pr-merge (FORGE_URL, the token from key GITEA_AGENTS_TOKEN of ~/gitea/.env, FORGE_ENV_FILE for
+# the tests). pr-wait and pr-merge are the scripts beside this one. Needs jq, curl 7.84 or newer and flock.
+# Runs under /bin/bash -p; started as "bash pr-land" or "sh pr-land" it runs itself again that way. Refuses to
+# run under xtrace (bash -x).
+
+case $- in
+  *p*) ;;
+  *)
+    case $- in *x*) echo "pr-land: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
+    # shellcheck disable=SC2093  # the lines after exec run only when it did not happen
+    case ${_FORGE_REEXEC-} in '') _FORGE_REEXEC=1 exec /bin/bash -p -- "$0" "$@" ;; esac
+    _forge_stop=
+    : "${_forge_stop:?pr-land must run under /bin/bash -p and could not run itself again under it}"
+    ;;
+esac
+unset _FORGE_REEXEC
+set -euo pipefail
+PROG="pr-land"
+_self=$(readlink -f -- "${BASH_SOURCE[0]}")
+_dir=${_self%/*}
+# shellcheck source=forge-lib.sh
+. "$_dir/forge-lib.sh"
+
+base="" msg_file="" ctx_file="" label=land attempts=3 timeout=3600 interval=20 keep=0
+declare -a ctxs=() pos=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) sed -n '2,${/^#/!q;s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
+    --base) need_val "$1" $#; base=$2; shift 2 ;;
+    --message-file) need_val "$1" $#; msg_file=$2; shift 2 ;;
+    --context) need_val "$1" $#; ctxs+=("$2"); shift 2 ;;
+    --contexts-file) need_val "$1" $#; ctx_file=$2; shift 2 ;;
+    --label) need_val "$1" $#; label=$2; shift 2 ;;
+    --attempts) need_val "$1" $#; attempts=$2; shift 2 ;;
+    --timeout) need_val "$1" $#; timeout=$2; shift 2 ;;
+    --interval) need_val "$1" $#; interval=$2; shift 2 ;;
+    --keep-branch) keep=1; shift ;;
+    -*) die 2 "unknown argument: $1" ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+[ "${#pos[@]}" = 2 ] || die 2 "expected OWNER/REPO and the PR number (see --help)"
+repo=${pos[0]} pr=${pos[1]}
+is_repo "$repo" || die 2 "the repo must be OWNER/REPO"
+is_uint "$pr" || die 2 "the PR must be a number"
+[ -n "$base" ] || die 2 "--base is required: the branch the PR must merge into"
+[ -n "$msg_file" ] || die 2 "--message-file is required"
+[ -f "$msg_file" ] && [ -r "$msg_file" ] || die 2 "the message file is missing or cannot be read"
+[ -n "$label" ] || die 2 "--label must not be empty"
+is_uint "$attempts" && [ "$attempts" -ge 1 ] || die 2 "--attempts must be a whole number, at least 1"
+is_uint "$timeout" || die 2 "--timeout must be a whole number of seconds"
+is_uint "$interval" && [ "$interval" -ge 1 ] || die 2 "--interval must be a whole number of seconds, at least 1"
+if [ -n "$ctx_file" ]; then
+  [ -f "$ctx_file" ] && [ -r "$ctx_file" ] || die 2 "the contexts file is missing or cannot be read"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case $line in ''|'#'*) continue ;; esac
+    ctxs+=("$line")
+  done <"$ctx_file"
+fi
+[ "${#ctxs[@]}" -ge 1 ] || die 2 "at least one context is required (--context or --contexts-file)"
+type -P flock >/dev/null || die 2 "flock not found on PATH"
+
+forge_init
+
+# one land at a time per repository
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/orchestrate
+mkdir -p -- "$state_dir" || die 2 "cannot create $state_dir"
+lock_file=$state_dir/land-${repo//\//__}.lock
+exec 9>>"$lock_file" || die 2 "cannot open the lock file $lock_file"
+if ! flock -n 9; then
+  echo "$PROG: another land of $repo holds the lock; waiting for it" >&2
+  flock 9 || die 2 "cannot take the lock $lock_file"
+fi
+
+# ---- state to put back when the land does not end in a merge
+label_id="" label_on=0 orig_title="" undrafted=0 cleaned=0
+cleanup() {
+  [ "$cleaned" = 0 ] || return 0
+  cleaned=1
+  if [ "$undrafted" = 1 ]; then
+    api_raw PATCH "/repos/$repo/pulls/$pr" "$(jq -n -c --arg t "$orig_title" '{title: $t}')" || true
+    [[ $API_CODE == 2* ]] || echo "$PROG: could not put the draft mark back (HTTP ${API_CODE:-none}); the title was: $orig_title" >&2
+  fi
+  if [ "$label_on" = 1 ] && [ -n "$label_id" ]; then
+    api_raw DELETE "/repos/$repo/issues/$pr/labels/$label_id" || true
+    [[ $API_CODE == 2* ]] || echo "$PROG: could not remove the label '$label' (HTTP ${API_CODE:-none}); remove it by hand" >&2
+  fi
+}
+# shellcheck disable=SC2329  # runs as the EXIT trap
+land_exit() {
+  local rc=$?
+  if [ "$rc" != 0 ] && [ "$rc" != 6 ] && [ "$cleaned" = 0 ]; then cleanup || true; fi
+  forge_on_exit "$rc"
+}
+trap land_exit EXIT
+abort() { echo "$PROG: aborted: $*; the PR stays open" >&2; cleanup; forge_exit 1; }
+
+head="" title="" b0=""
+# read_pr: the PR must be open, not merged, with BASE as its base; sets head and title
+read_pr() {
+  local state merged b
+  api_ok GET "/repos/$repo/pulls/$pr"
+  jq -e 'type == "object"' <<<"$API_BODY" >/dev/null 2>&1 || die 1 "the reply is not a pull request"
+  state=$(jq -r '.state // ""' <<<"$API_BODY")
+  merged=$(jq -r '.merged // false' <<<"$API_BODY")
+  [ "$merged" = false ] || die 3 "the PR is already merged"
+  [ "$state" = open ] || die 3 "the PR is not open (state '$state')"
+  b=$(jq -r '.base.ref // ""' <<<"$API_BODY")
+  [ "$b" = "$base" ] || die 3 "the PR's base branch is '$b', not '$base'"
+  head=$(jq -r '.head.sha // ""' <<<"$API_BODY")
+  [[ $head =~ ^[0-9a-f]{40}$ ]] || die 1 "the PR has no readable head sha"
+  title=$(jq -r '.title // ""' <<<"$API_BODY")
+}
+# base_sha: the head commit of the base branch
+base_sha() {
+  local enc s
+  enc=$(jq -rn --arg b "$base" '$b | split("/") | map(@uri) | join("/")')
+  api_ok GET "/repos/$repo/branches/$enc"
+  s=$(jq -r 'if type == "object" and (.commit.id | type) == "string" then .commit.id else "" end' <<<"$API_BODY" 2>/dev/null) || s=""
+  [[ $s =~ ^[0-9a-f]{40}$ ]] || die 1 "cannot read the head of the base branch '$base'"
+  printf '%s' "$s"
+}
+# the label, by exact name, exactly once
+all=$(get_all "/repos/$repo/labels")
+found=$(jq -c --arg n "$label" '[.[] | select(.name == $n) | .id]' <<<"$all")
+[ "$(jq 'length' <<<"$found")" = 1 ] || die 3 "the label '$label' exists $(jq 'length' <<<"$found") times in $repo (must be exactly once); nothing was changed"
+label_id=$(jq -r '.[0]' <<<"$found")
+
+has_label() { # the PR carries the label now
+  api_ok GET "/repos/$repo/issues/$pr/labels"
+  jq -e --arg n "$label" 'type == "array" and any(.[]; .name == $n)' <<<"$API_BODY" >/dev/null 2>&1
+}
+remove_label() {
+  api_ok DELETE "/repos/$repo/issues/$pr/labels/$label_id"
+  label_on=0
+}
+add_label() {
+  label_on=1   # set first: a failed or unanswered add is cleaned up too
+  api_ok POST "/repos/$repo/issues/$pr/labels" "$(jq -n -c --argjson i "$label_id" '{labels: [$i]}')"
+}
+# report_reds: one line per context that is not green on the tested head, with its target URL
+report_reds() {
+  get_statuses "$repo" "$head" || { echo "$PROG: cannot read the statuses of ${head:0:12} to name the failures: $STATUS_ERR" >&2; return 0; }
+  local c
+  for c in "${ctxs[@]}"; do
+    jq -r --arg c "$c" --argjson n "$baseline" '[.[] | select(.context == $c and .id > $n)] | sort_by(.id) | last
+      | if . == null then "  \($c): no status yet"
+        elif (.status == "success" or .status == "skipped") then empty
+        else "  \($c): \(.status) \(.target_url // "(no target url)")" end' <<<"$STATUSES" >&2 || true
+  done
+}
+
+declare -a ctxargs=()
+for c in "${ctxs[@]}"; do ctxargs+=(--context "$c"); done
+baseline=0
+pass=0
+while :; do
+  pass=$((pass + 1))
+  [ "$pass" -le "$attempts" ] || abort "the base branch '$base' moved during each of the $attempts attempts"
+  [ "$pass" = 1 ] || echo "$PROG: the base moved while CI ran; starting again (attempt $pass of $attempts)" >&2
+
+  read_pr
+  b0=$(base_sha)
+  api_raw POST "/repos/$repo/pulls/$pr/update?style=merge" '{}'
+  e=$(api_error_text)
+  if [ -n "$e" ]; then
+    m=$(api_message || true)
+    if [ "$API_RC" = 0 ] && [ "$API_CODE" = 422 ] && grep -qiE 'up.to.date' <<<"$m"; then :
+    elif [ "$API_RC" = 0 ] && { [ "$API_CODE" = 409 ] || grep -qi 'conflict' <<<"$m"; }; then
+      abort "merging '$base' into the PR branch conflicts ($e); nothing else was changed"
+    else
+      abort "the update of the PR branch failed: $e"
+    fi
+  fi
+  read_pr
+  orig_title_now=$title
+
+  get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
+  baseline=$(jq '[.[].id] | max // 0' <<<"$STATUSES")
+
+  if has_label; then remove_label; fi
+  add_label
+
+  wrc=0
+  "$_dir/pr-wait" "$repo" "$pr" --sha "$head" "${ctxargs[@]}" --allow-skipped --after-id "$baseline" \
+    --timeout "$timeout" --interval "$interval" || wrc=$?
+  case $wrc in
+    0) ;;
+    1) report_reds; abort "CI is not green on ${head:0:12} (or the PR was closed)" ;;
+    3) abort "the PR's head moved while CI ran (it was ${head:0:12})" ;;
+    4) report_reds; abort "CI did not finish on ${head:0:12} within ${timeout}s" ;;
+    *) abort "waiting for CI on ${head:0:12} failed (pr-wait exit $wrc)" ;;
+  esac
+
+  b2=$(base_sha)
+  if [ "$b2" != "$b0" ]; then remove_label; continue; fi
+  break
+done
+
+# green on the exact head, base unchanged since the update: drop the draft mark, then pr-merge
+if has_wip_prefix "$orig_title_now"; then
+  orig_title=$orig_title_now
+  stripped=$(sed -E 's/^[[:space:]]*(\[(wip|draft)\]|(wip|draft):)[[:space:]]*//I' <<<"$orig_title_now")
+  undrafted=1   # set first: a failed or unanswered edit is put back too
+  api_ok PATCH "/repos/$repo/pulls/$pr" "$(jq -n -c --arg t "$stripped" '{title: $t}')"
+fi
+mrc=0
+declare -a mkeep=(); [ "$keep" = 0 ] || mkeep=(--keep-branch)
+"$_dir/pr-merge" "$repo" "$pr" --sha "$head" --base "$base" --message-file "$msg_file" "${ctxargs[@]}" --allow-skipped "${mkeep[@]}" || mrc=$?
+case $mrc in
+  0) cleaned=1; exit 0 ;;
+  6|12[4-9]|1[3-9][0-9]|[2-9][0-9][0-9])
+    cleaned=1   # a merge request may have been sent: leave everything as it is
+    echo "$PROG: pr-merge ended with exit $mrc: the outcome is open; read the PR before doing anything else" >&2
+    _FORGE_DONE=1; exit 6 ;;
+  *) abort "pr-merge refused or failed (exit $mrc)" ;;
+esac

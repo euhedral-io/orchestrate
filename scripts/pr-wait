@@ -2,6 +2,7 @@
 # Wait until the named commit statuses of a pull request's head are all green.
 #
 #   pr-wait OWNER/REPO PR --sha PREFIX --context C [--context C]... [--timeout S] [--interval S]
+#           [--allow-skipped] [--after-id N]
 #
 # PREFIX is the start (7 to 40 hex digits, any case) of the head sha you expect. Each --context is the
 # exact name of a commit status, case included (it may contain spaces and parentheses, e.g.
@@ -12,7 +13,10 @@
 # read of the list not count (see below), as neither the newest one nor the count can be told. A context
 # with no status yet or "pending" keeps the wait going; "success" is green; "failure", "error" or anything
 # else (a skipped job's status too) is not green and ends the wait at once (exit 1, each such context
-# named). It is never green before every named context has a status; when all are success, "all N
+# named). With --allow-skipped a "skipped" newest status counts as success (a job that its `if:` turned off
+# reports it, and Gitea's own required-check merge accepts it); the default is off. With --after-id N only the
+# statuses with an id above N are read (the statuses that existed before a run was started are not that run's):
+# a context with none yet is waited for. It is never green before every named context has a status; when all are success, "all N
 # context(s) are success on <sha>" is printed.
 # --interval (default 20, at least 1) is the pause between polls in seconds, --timeout (default 3600; 0: one
 # poll) the total wait; at the timeout the contexts still missing or pending are printed (exit 4).
@@ -55,7 +59,7 @@ _self=$(readlink -f -- "${BASH_SOURCE[0]}")
 # shellcheck source=forge-lib.sh
 . "${_self%/*}/forge-lib.sh"
 
-sha="" timeout=3600 interval=20
+sha="" timeout=3600 interval=20 allow_skipped=0 after_id=0
 declare -a ctxs=() pos=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -64,6 +68,8 @@ while [ $# -gt 0 ]; do
     --context) need_val "$1" $#; ctxs+=("$2"); shift 2 ;;
     --timeout) need_val "$1" $#; timeout=$2; shift 2 ;;
     --interval) need_val "$1" $#; interval=$2; shift 2 ;;
+    --allow-skipped) allow_skipped=1; shift ;;
+    --after-id) need_val "$1" $#; after_id=$2; shift 2 ;;
     -*) die 2 "unknown argument: $1" ;;
     *) pos+=("$1"); shift ;;
   esac
@@ -76,6 +82,7 @@ is_uint "$pr" || die 2 "the PR must be a number"
 sha=${sha,,}
 [ "${#ctxs[@]}" -ge 1 ] || die 2 "at least one --context is required"
 is_uint "$timeout" || die 2 "--timeout must be a whole number of seconds"
+is_uint "$after_id" || die 2 "--after-id must be a whole number"
 is_uint "$interval" && [ "$interval" -ge 1 ] || die 2 "--interval must be a whole number of seconds, at least 1"
 
 FORGE_FAIL_CODE=5   # a command that fails is an error, never a verdict
@@ -106,10 +113,12 @@ poll() {
   [[ $HEAD =~ ^[0-9a-f]{40}$ ]] || { POLL_ERR="the PR has no readable head sha"; return 5; }
   [[ $HEAD == "$sha"* ]] || { VERDICT="head moved: the PR head is now ${HEAD:0:12}, not $sha"; return 11; }
   get_statuses "$repo" "$HEAD" || { POLL_ERR=$STATUS_ERR; return 5; }
+  if [ "$after_id" != 0 ]; then STATUSES=$(jq -c --argjson n "$after_id" '[.[] | select(.id > $n)]' <<<"$STATUSES") || { POLL_ERR="the statuses cannot be filtered"; return 5; }; fi
   for c in "${ctxs[@]}"; do
     st=$(ctx_state "$STATUSES" "$c") || { VERDICT="a status of '$c' has no numeric id, so the newest one cannot be told"; return 10; }
     case $st in
       success) ;;
+      skipped) [ "$allow_skipped" = 1 ] || REDS+=("'$c' is $st") ;;
       ""|pending) WAITING+=("$c (${st:-no status yet})") ;;
       *) REDS+=("'$c' is $st") ;;
     esac
