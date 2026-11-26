@@ -2,7 +2,7 @@
 # Merge a pull request on the forge (Gitea) with a merge commit, after refusing everything unsafe.
 #
 #   pr-merge OWNER/REPO PR --sha FULL_SHA --base BRANCH --message-file FILE [--keep-branch]
-#            (--context C [--context C]... | --no-checks)
+#            (--context C [--context C]... | --no-checks) [--allow-skipped]
 #
 # FULL_SHA is the full 40-hex, lower-case head sha you reviewed; BRANCH is the branch the PR must merge into
 # (required: a PR that was re-pointed after the review is refused). Each --context is the exact name of a
@@ -10,6 +10,8 @@
 # numeric id, requested with sort=leastindex, one row per id, the count checked against the X-Total-Count of
 # the last page, 3 reads 2 s apart at most; a status without a numeric id, of any context, or a count that
 # does not add up, is a refusal).
+# --allow-skipped makes a "skipped" newest status count as success for a context (default off: skipped is a
+# refusal; a job that its `if:` turned off reports it and Gitea's own required-check merge accepts it).
 # --no-checks says that no status is required; one of the two is mandatory. The merge commit gets the title
 # "Merge branch '<head>' into '<base>'" and the text of FILE as its message; the file is read once, and what
 # was checked is what is sent.
@@ -83,7 +85,7 @@ _self=$(readlink -f -- "${BASH_SOURCE[0]}")
 # shellcheck source=forge-lib.sh
 . "${_self%/*}/forge-lib.sh"
 
-sha="" want_base="" msg_file="" keep=0 nochecks=0
+sha="" want_base="" msg_file="" keep=0 nochecks=0 allow_skipped=0
 declare -a ctxs=() pos=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -94,6 +96,7 @@ while [ $# -gt 0 ]; do
     --context) need_val "$1" $#; ctxs+=("$2"); shift 2 ;;
     --keep-branch) keep=1; shift ;;
     --no-checks) nochecks=1; shift ;;
+    --allow-skipped) allow_skipped=1; shift ;;
     -*) die 2 "unknown argument: $1" ;;
     *) pos+=("$1"); shift ;;
   esac
@@ -191,7 +194,7 @@ check_statuses() {
   esac
   for c in "${ctxs[@]}"; do
     st=$(ctx_state "$STATUSES" "$c") || refuse "a status of '$c' has no numeric id, so the newest one cannot be told"
-    [ "$st" = success ] || refuse "the status '$c' is ${st:-missing}, not success"
+    if [ "$st" = success ] || { [ "$allow_skipped" = 1 ] && [ "$st" = skipped ]; }; then :; else refuse "the status '$c' is ${st:-missing}, not success"; fi
   done
   st_checked=1
 }

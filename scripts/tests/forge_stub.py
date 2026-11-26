@@ -39,6 +39,21 @@ The scenario (JSON) holds:
   merge_applies     true: a merge answered with an error code (or no answer) has been applied all the same
   lands_after       K: a merge that was not applied by its answer shows as merged at the K-th read of the PR after
                     the merge request (1 = the first read)
+  update_replies    [[code, message], ..] consumed in order, the last repeats (default [[200, ""]]): the answers of
+                    POST /pulls/<n>/update (update branch); on a 2xx the PR's head becomes update_head[k-1] (the list
+                    of new head shas, one per update; none: the head stays)
+  after_update      {"<k>": world} applied right after the k-th update request (same keys as after_merge, and
+                    statuses_by_sha {"<sha>": [..]})
+  after_label       {"<k>": world} applied right after the k-th request that adds a label to an issue
+  POST /issues/<n>/labels {labels:[id,..]} adds the labels of the repository list `labels` with these ids to the PR and
+                    its issue; DELETE /issues/<n>/labels/<id> removes one; PATCH /pulls/<n> {title} sets the title.
+  branches          {"<name>": {protected, commit_seq: [sha, ..]}}: with commit_seq the branch answers
+                    commit.id = the entry of the k-th read of that branch (the last repeats)
+  up_to_date        true: the base is already in the PR branch: GET /compare/<a>...<b> answers total_commits 0 (else
+                    compare_total, default 1) and an update request answers HTTP 500 "HeadBranch <ref> is up to date",
+                    as Gitea 28.4 does (update_replies is not used then)
+  pull_ref_seq      [sha, ..]: GET /git/refs/pull/<n>/head answers [{ref, object:{sha}}] with the entry of the k-th read (the
+                    last repeats); without it the sha is the PR's head_sha (the ref has caught up)
   cap               page size cap (default 50)
 """
 import json, os, re, socket, sys, urllib.parse
@@ -50,7 +65,7 @@ S = json.load(open(scn_path))
 S.setdefault("cap", 50)
 S.setdefault("user", "agents")
 S.setdefault("merge_replies", [[200, ""]])
-state = {"landing": None, "fail_n": {}, "merge_i": 0, "status_i": 0, "sr_i": 0, "pr_reads": {}, "next_pr": 100}
+state = {"ref_i": 0, "landing": None, "update_i": 0, "label_i": 0, "branch_reads": {}, "fail_n": {}, "merge_i": 0, "status_i": 0, "sr_i": 0, "pr_reads": {}, "next_pr": 100}
 V = "/api/v1"
 
 
@@ -125,17 +140,21 @@ class H(BaseHTTPRequestHandler):
     def go(self, method):
         self.go1(method)
 
+    def apply_world(self, v):
+        for n, upd in v.get("prs", {}).items():
+            S["prs"][n].update(upd)
+        S.setdefault("issue_labels", {}).update(v.get("issue_labels", {}))
+        if "statuses" in v:
+            S["statuses"] = v["statuses"]
+        S.setdefault("statuses_by_sha", {}).update(v.get("statuses_by_sha", {})) if "statuses_by_sha" in v else None
+        for b, upd in v.get("branches", {}).items():
+            S.setdefault("branches", {}).setdefault(b, {}).update(upd)
+
     def after_merge(self):
         # before the answer goes out, so the client's next request always sees the changed world
         for k, v in S.get("after_merge", {}).items():
             if int(k) == state["merge_i"]:
-                for n, upd in v.get("prs", {}).items():
-                    S["prs"][n].update(upd)
-                S.setdefault("issue_labels", {}).update(v.get("issue_labels", {}))
-                if "statuses" in v:
-                    S["statuses"] = v["statuses"]
-                for b, upd in v.get("branches", {}).items():
-                    S.setdefault("branches", {}).setdefault(b, {}).update(upd)
+                self.apply_world(v)
 
     def go1(self, method):
         u = urllib.parse.urlparse(self.path)
@@ -183,7 +202,73 @@ class H(BaseHTTPRequestHandler):
             br = S.get("branches", {}).get(urllib.parse.unquote(r.group(1)))
             if br is None:
                 return self.send(404, {"message": "branch does not exist"})
-            return self.send(200, dict(br, name=urllib.parse.unquote(r.group(1))))
+            name = urllib.parse.unquote(r.group(1))
+            out = dict(br, name=name)
+            if "commit_seq" in br:
+                i = state["branch_reads"].get(name, 0); state["branch_reads"][name] = i + 1
+                out["commit"] = {"id": br["commit_seq"][min(i, len(br["commit_seq"]) - 1)]}
+            return self.send(200, out)
+        r = re.match(r"^/compare/([0-9a-f]+)\.\.\.([0-9a-f]+)$", rest)
+        if method == "GET" and r:
+            n_ = 0 if S.get("up_to_date") else S.get("compare_total", 1)
+            return self.send(200, {"total_commits": n_, "commits": []})
+        r = re.match(r"^/git/refs/pull/(\d+)/head$", rest)
+        if method == "GET" and r:
+            if r.group(1) not in S["prs"]:
+                return self.send(404, {"message": "no such ref"})
+            seq = S.get("pull_ref_seq") or [S["prs"][r.group(1)].get("head_sha", "a" * 40)]
+            sha_ = seq[min(state["ref_i"], len(seq) - 1)]; state["ref_i"] += 1
+            return self.send(200, [{"ref": "refs/pull/%s/head" % r.group(1), "object": {"sha": sha_, "type": "commit"}}])
+        r = re.match(r"^/pulls/(\d+)/update$", rest)
+        if method == "POST" and r:
+            if r.group(1) not in S["prs"]:
+                return self.send(404, {"message": "pull request does not exist"})
+            state["update_i"] += 1
+            if S.get("up_to_date"):
+                return self.send(500, {"message": "HeadBranch %s is up to date" % S["prs"][r.group(1)].get("head_ref", "feat")})
+            reps = S.get("update_replies", [[200, ""]])
+            code, msg = reps[min(state["update_i"], len(reps)) - 1][:2]
+            if code < 300 and S.get("update_head"):
+                heads = S["update_head"]
+                S["prs"][r.group(1)]["head_sha"] = heads[min(state["update_i"], len(heads)) - 1]
+                S["prs"][r.group(1)].pop("head_seq", None)
+            for k, v in S.get("after_update", {}).items():
+                if int(k) == state["update_i"]:
+                    self.apply_world(v)
+            return self.send(code, {"message": msg} if msg else None)
+        r = re.match(r"^/pulls/(\d+)$", rest)
+        if method == "PATCH" and r:
+            if r.group(1) not in S["prs"]:
+                return self.send(404, {"message": "pull request does not exist"})
+            if data and "title" in data:
+                S["prs"][r.group(1)]["title"] = data["title"]
+            return self.send(201, self.pr_json(r.group(1)))
+        r = re.match(r"^/issues/(\d+)/labels$", rest)
+        if method == "POST" and r:
+            n_ = r.group(1)
+            if n_ not in S.get("issue_labels", {}):
+                return self.send(404, {"message": "no labels"})
+            want = (data or {}).get("labels", [])
+            known = {x["id"]: x for x in S.get("labels", [])}
+            if any(i not in known for i in want):
+                return self.send(422, {"message": "label does not exist"})
+            for i in want:
+                if all(x["id"] != i for x in S["issue_labels"][n_]):
+                    S["issue_labels"][n_].append({"id": i, "name": known[i]["name"]})
+            S["prs"][n_]["labels"] = [dict(x) for x in S["issue_labels"][n_]]
+            state["label_i"] += 1
+            for k, v in S.get("after_label", {}).items():
+                if int(k) == state["label_i"]:
+                    self.apply_world(v)
+            return self.send(200, S["issue_labels"][n_])
+        r = re.match(r"^/issues/(\d+)/labels/(\d+)$", rest)
+        if method == "DELETE" and r:
+            n_ = r.group(1)
+            if n_ not in S.get("issue_labels", {}):
+                return self.send(404, {"message": "no labels"})
+            S["issue_labels"][n_] = [x for x in S["issue_labels"][n_] if str(x["id"]) != r.group(2)]
+            S["prs"][n_]["labels"] = [dict(x) for x in S["issue_labels"][n_]]
+            return self.send(204)
         r = re.match(r"^/pulls/(\d+)/merge$", rest)
         if method == "POST" and r:
             if r.group(1) in S["prs"]:
@@ -281,6 +366,7 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self): self.go("POST")
     def do_DELETE(self): self.go("DELETE")
     def do_PUT(self): self.go("PUT")
+    def do_PATCH(self): self.go("PATCH")
 
 
 srv = HTTPServer(("127.0.0.1", 0), H)

@@ -1,7 +1,7 @@
 #!/bin/bash -p
-# Tests of pr-open, pr-wait, pr-merge and job-log against a loopback stub of the Gitea API (forge_stub.py).
+# Tests of pr-open, pr-wait, pr-merge, pr-land and job-log against a loopback stub of the Gitea API (forge_stub.py).
 #
-#   run.sh [GROUP]...        groups: lib open wait merge joblog sens envself (default: all)
+#   run.sh [GROUP]...        groups: lib open wait merge land joblog sens envself (default: all)
 #
 # No test sleeps or reaches a real forge. Each case starts the stub on a free port (the port comes back
 # through a named pipe), runs a script with a made-up token in a temp env file (FORGE_ENV_FILE, mode 0600)
@@ -50,7 +50,9 @@ done < <(compgen -e)
   && [ -d "$W" ] && [ ! -L "$W" ] && [ -O "$W" ] || { echo "run.sh: FORGE_SUITE_W, HOME or TMPDIR is not what the first run set" >&2; exit 2; }
 [ -z "$(declare -F)" ] || { echo "run.sh: a shell function came from the environment" >&2; exit 2; }
 unset FORGE_SUITE_W _bad _n
-PATH0=$PATH
+# /usr/bin and /bin first: a mise shim for jq run under the suite's fake HOME can exec the jq shim again for ever
+PATH0=/usr/bin:/bin:$PATH
+PATH=$PATH0
 here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
 SCRIPTS=$FORGE_SCRIPTS_DIR
 STUB_PID=""
@@ -95,6 +97,9 @@ cat >"$W/bin/sleep" <<SHIM
 printf '%s\\n' "\$*" >>"$W/sleeps"
 mapfile -t _l <"$W/sleeps"
 if [ "\${#_l[@]}" -gt 200 ]; then echo "sleep shim: more than 200 pauses" >&2; : >>"$W/sleep.cap"; exit 1; fi
+# a case that wants to interrupt a script while it waits makes the fifos sleep.gate and sleep.up: the shim then announces the
+# pause on sleep.up and blocks on sleep.gate (an event, not a timer)
+if [ -p "$W/sleep.gate" ]; then echo up >"$W/sleep.up"; read -r _ <"$W/sleep.gate"; fi
 exit 0
 SHIM
 chmod +x "$W/bin/curl" "$W/bin/jq" "$W/bin/sleep"
@@ -1597,6 +1602,267 @@ KEEP
   expect_not_in out "$FTOK"; fin
 }
 
+# ---------------------------------------------------------------- land
+# pr-land, and --allow-skipped of pr-wait and pr-merge. The scenario: PR 7 (base main) whose branch is updated to
+# SHA2 (the first update) or SHA3 (the second); the statuses of an earlier run sit on SHA2 (id 1, failure) and the
+# land run's own arrive when the label is added (after_label); the base branch answers B1 on every read unless a
+# case moves it.
+SHA3=$(printf 'd%.0s' {1..40}); B1=$(printf '1%.0s' {1..40}); B2=$(printf '2%.0s' {1..40}); B3=$(printf '3%.0s' {1..40}); B4=$(printf '4%.0s' {1..40})
+CTX2='ci / other (pull_request)'
+LBASE='{user:"agents",
+ prs:{"7":{title:"Add thing (#12)",state:"open",head_sha:$sha,head_ref:"feat",base_ref:"main",labels:[]}},
+ issue_labels:{"7":[]},
+ repo:{default_branch:"main"},
+ branches:{feat:{protected:false}, main:{protected:true, commit_seq:[$b1]}},
+ labels:[{id:1,name:"bug"},{id:5,name:"land"}],
+ update_head:[$s2,$s3],
+ statuses_by_sha:{($sha):[{id:1,context:$ctx,status:"failure"}], ($s2):[{id:1,context:$ctx,status:"failure"}], ($s3):[]},
+ after_label:{"1":{statuses_by_sha:{($s2):[{id:1,context:$ctx,status:"failure"},{id:2,context:$ctx,status:"success"}]}},
+              "2":{statuses_by_sha:{($s3):[{id:3,context:$ctx,status:"success"}]}}}}'
+# lsc FILTER: the land scenario with a jq filter applied
+# every status gets the target url of run 1677 unless the case gave one; the runs of Actions (run 1677 on each tested head) unless the case set them
+LNORM='(.statuses_by_sha |= with_entries(.value |= map(.target_url //= "http://ci.example/o/r/actions/runs/1677/jobs/\(.id)")))
+  | (.after_label |= with_entries(.value |= (if has("statuses_by_sha") then .statuses_by_sha |= with_entries(.value |= map(.target_url //= "http://ci.example/o/r/actions/runs/1677/jobs/\(.id)")) else . end)))
+  | .runs //= [{id:1677,run_number:1039,head_sha:$sha},{id:1677,run_number:1039,head_sha:$s2},{id:1677,run_number:1039,head_sha:$s3}]'
+lsc() { jq -n --arg sha "$SHA" --arg ctx "$CTX" --arg ctx2 "$CTX2" --arg s2 "$SHA2" --arg s3 "$SHA3" --arg b1 "$B1" --arg b2 "$B2" --arg b3 "$B3" --arg b4 "$B4" "$LBASE | ${1:-.} | $LNORM" >"$W/scn.json"; }
+L() { run pr-land o/r 7 --base main --message-file "$W/msg" --interval 1 --require-success "$CTX" "$@"; }
+LC() { L --context "$CTX" "$@"; }
+# line_of PATTERN: the number of the first request line that matches; expect_order A B: A is requested before B
+line_of() { grep -nE -- "$1" "$W/log" 2>/dev/null | head -n 1 | cut -d: -f1; }
+expect_order() { local a b; a=$(line_of "$1"); b=$(line_of "$2"); [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] && ok || bad "'$1' (line '${a:-none}') is not before '$2' (line '${b:-none}')"; }
+UPD='^POST /api/v1/repos/o/r/pulls/7/update'
+LADD='^POST /api/v1/repos/o/r/issues/7/labels '
+LDEL='^DELETE /api/v1/repos/o/r/issues/7/labels/5 '
+PATCH7='^PATCH /api/v1/repos/o/r/pulls/7 '
+MERGE7='^POST /api/v1/repos/o/r/pulls/7/merge '
+g_land() {
+  local pid
+
+  case_ "pr-land: green run: update, label, wait on the new head, merge with that head's sha; the stale status of an earlier run does not count"
+  lsc; start
+  LC; expect_rc 0; expect_in out "merged $MC"
+  expect_count "$UPD" 1; expect_count "$LADD" 1; expect_count "$LDEL" 0; expect_count "$PATCH7" 0; expect_count "$MERGE7" 1
+  expect_order "$UPD" "$LADD"; expect_order "$LADD" "$MERGE7"
+  [ "$(posted_body "$MERGE7" | jq -r .head_commit_id)" = "$SHA2" ] && ok || bad "the merge did not name the tested head"
+  [ "$(posted_body "$LADD" | jq -c .labels)" = "[5]" ] && ok || bad "the label body: $(posted_body "$LADD")"
+  fin
+
+  case_ "pr-land: the label already there is removed, then added (a new event)"
+  lsc '.issue_labels["7"]=[{id:5,name:"land"}] | .prs["7"].labels=[{id:5,name:"land"}]'; start
+  LC; expect_rc 0
+  expect_count "$LDEL" 1; expect_count "$LADD" 1; expect_order "$UPD" "$LDEL"; expect_order "$LDEL" "$LADD"; expect_order "$LADD" "$MERGE7"
+  fin
+
+  case_ "pr-land: a conflict aborts with one line; no label, no title change, no merge"
+  lsc '.update_replies=[[409,"merge conflict"]]'; start
+  LC; expect_rc 1; expect_in err "aborted: merging 'main' into the PR branch conflicts"
+  [ "$(wc -l <"$W/err")" = 1 ] && ok || bad "more than one line: $(cat "$W/err")"
+  expect_count "$LADD" 0; expect_count "$LDEL" 0; expect_count "$PATCH7" 0; expect_count "$MERGE7" 0
+  fin
+
+  case_ "pr-land: a branch with nothing behind (Gitea answers its update with HTTP 500 up to date) is not updated and lands"
+  lsc '.up_to_date=true | .update_head=[] | .after_label["1"].statuses_by_sha={($sha):[{id:1,context:$ctx,status:"failure"},{id:2,context:$ctx,status:"success"}]}'; start
+  LC; expect_rc 0; expect_in out "merged $MC"; expect_count "$UPD" 0; expect_count "$LADD" 1; expect_count "$MERGE7" 1
+  [ "$(posted_body "$MERGE7" | jq -r .head_commit_id)" = "$SHA" ] && ok || bad "the merge did not name the head"
+  fin
+
+  case_ "pr-land: an update answering up to date after all (a race with the compare) is not an error"
+  lsc '.update_replies=[[500,"HeadBranch feat is up to date"]] | .update_head=[] | .after_label["1"].statuses_by_sha={($sha):[{id:1,context:$ctx,status:"failure"},{id:2,context:$ctx,status:"success"}]}'; start
+  LC; expect_rc 0; expect_count "$UPD" 1; expect_count "$MERGE7" 1
+  fin
+
+  case_ "pr-land: another update error aborts"
+  lsc '.update_replies=[[500,"boom"]]'; start
+  LC; expect_rc 1; expect_in err "the update of the PR branch failed"; expect_count "$LADD" 0; expect_count "$MERGE7" 0; fin
+
+  case_ "pr-land: a red run aborts: label removed, PR open and still a draft, no merge, the context and its URL named"
+  lsc '.prs["7"].title="WIP: Add thing (#12)"
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"failure",target_url:"http://ci.example/run/9/jobs/1"}]'; start
+  LC; expect_rc 1; expect_in err "aborted: CI is not green"; expect_in err "$CTX: failure http://ci.example/run/9/jobs/1"
+  expect_count "$LDEL" 1; expect_order "$LADD" "$LDEL"; expect_count "$PATCH7" 0; expect_count "$MERGE7" 0
+  fin
+
+  case_ "pr-land: a cancelled run (failure and still-pending jobs) aborts, every bad context named, no merge"
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"failure",target_url:"http://ci.example/run/9/jobs/1"},{id:3,context:$ctx2,status:"pending",target_url:"http://ci.example/run/9/jobs/2"}]'; start
+  LC --context "$CTX2"; expect_rc 1; expect_in err "aborted: CI is not green"; expect_in err "$CTX: failure http://ci.example/run/9/jobs/1"
+  expect_count "$LDEL" 1; expect_count "$MERGE7" 0
+  fin
+
+  case_ "pr-land: a run that never reports (cancelled before its jobs started) ends at the timeout: label removed, no merge"
+  lsc '.after_label={}'; start
+  LC --timeout 0; expect_rc 1; expect_in err "did not finish"; expect_in err "$CTX: no status yet"
+  expect_count "$LDEL" 1; expect_count "$MERGE7" 0
+  fin
+
+  case_ "pr-land: the statuses of an earlier run on the same head are not this run's: an old success without a new status does not merge"
+  lsc '.update_head=[$sha] | .statuses_by_sha[$sha]=[{id:1,context:$ctx,status:"success"}] | .after_label={}'; start
+  LC --timeout 0; expect_rc 1; expect_in err "did not finish"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  fin
+
+  case_ "pr-land: nothing merges unless every context is green on the tested head: one context green only on the old head"
+  lsc '.statuses_by_sha[$sha]=[{id:1,context:$ctx2,status:"success"}]
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"}]'; start
+  LC --context "$CTX2" --timeout 0; expect_rc 1; expect_in err "$CTX2: no status yet"; expect_count "$MERGE7" 0
+  fin
+
+  case_ "pr-land: the PR head moving while CI ran aborts; no merge"
+  lsc '.after_label["1"].prs={"7":{head_sha:$s3}} | .statuses_by_sha[$s3]=[]'; start
+  LC; expect_rc 1; expect_in err "head moved"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  fin
+
+  case_ "pr-land: skipped counts as green (a job its if: turned off); a PR that was a draft is made ready and merged"
+  lsc '.prs["7"].title="WIP: Add thing (#12)"
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx2,status:"skipped"}]'; start
+  LC --context "$CTX2"; expect_rc 0; expect_in out "merged $MC"
+  expect_count "$PATCH7" 1; [ "$(posted_body "$PATCH7" | jq -r .title)" = "Add thing (#12)" ] && ok || bad "the draft mark was not dropped: $(posted_body "$PATCH7")"
+  expect_order "$PATCH7" "$MERGE7"; expect_order "$LADD" "$PATCH7"
+  fin
+
+  case_ "pr-land: every context skipped (a run that was not a land run) aborts: no merge, label removed"
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"skipped"},{id:3,context:$ctx2,status:"skipped"}]'; start
+  LC --context "$CTX2"; expect_rc 1; expect_in err "the required context '$CTX' is not success"; expect_in err "$CTX: skipped"
+  expect_count "$MERGE7" 0; expect_count "$LDEL" 1; expect_count "$PATCH7" 0
+  fin
+
+  case_ "pr-land: the sentinel skipped with the rest green aborts"
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"skipped"},{id:3,context:$ctx2,status:"success"}]'; start
+  LC --context "$CTX2"; expect_rc 1; expect_in err "the required context '$CTX' is not success"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  fin
+
+  case_ "pr-land: the sentinel success with the rest skipped merges"
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx2,status:"skipped"}]'; start
+  LC --context "$CTX2"; expect_rc 0; expect_in out "merged $MC"; expect_count "$MERGE7" 1
+  fin
+
+  case_ "pr-land: a sentinel success older than the run (before the baseline) does not count"
+  lsc '.update_head=[$sha] | .statuses_by_sha[$sha]=[{id:1,context:$ctx,status:"success"}] | .after_label["1"].statuses_by_sha[$sha]=[{id:1,context:$ctx,status:"success"},{id:2,context:$ctx2,status:"success"}]'; start
+  LC --context "$CTX2" --timeout 0; expect_rc 1; expect_in err "did not finish"; expect_count "$MERGE7" 0
+  fin
+
+  case_ "pr-land: the pull ref lags behind the head: the label is added only after the ref equals the head"
+  lsc '.pull_ref_seq=[$sha,$sha,$s2]'; start
+  LC; expect_rc 0; expect_in out "merged $MC"; expect_count '^GET /api/v1/repos/o/r/git/refs/pull/7/head ' 3
+  [ "$(head -n "$(line_of "$LADD")" "$W/log" | grep -c 'git/refs/pull/7/head')" = 3 ] && ok || bad "the label was added before the ref caught up"
+  expect_sleeps "1 1"
+  fin
+
+  case_ "pr-land: the pull ref never catches up: aborts naming the ref, no label, no merge"
+  lsc '.pull_ref_seq=[$sha]'; start
+  LC --ref-timeout 0; expect_rc 1; expect_in err "refs/pull/7/head never became"; expect_count "$LADD" 0; expect_count "$LDEL" 0; expect_count "$MERGE7" 0
+  fin
+
+  case_ "pr-land: statuses from two runs (a stray label event posted over this run's) abort; no merge"
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx2,status:"success",target_url:"http://ci.example/o/r/actions/runs/1678/jobs/3"}]'; start
+  LC --context "$CTX2"; expect_rc 1; expect_in err "more than one run"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  fin
+
+  case_ "pr-land: a run of another commit (the stale pull ref; the runs of the head do not list it) aborts, however green its statuses"
+  lsc '.runs=[{id:1677,run_number:1039,head_sha:$sha}]'; start
+  LC; expect_rc 1; expect_in err "run 1677 is not a run of"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  fin
+
+  case_ "pr-land: statuses whose run is not a run of the head, or that carry no run, abort"
+  lsc '.runs=[{id:1678,run_number:1040,head_sha:$s2}]'; start
+  LC; expect_rc 1; expect_in err "run 1677 is not a run of"; expect_count "$MERGE7" 0
+  fin
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success",target_url:""}]'; start
+  LC; expect_rc 1; expect_in err "has no run in its target url"; expect_count "$MERGE7" 0
+  fin
+
+  case_ "pr-land: an interrupt (TERM) while waiting for CI runs the cleanup: label removed, no merge, lock free"
+  lsc '.after_label={}'; start
+  mkfifo "$W/sleep.gate" "$W/sleep.up"
+  ( exec "${CENV[@]}" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 30 "$SCRIPTS/pr-land" o/r 7 --base main --message-file "$W/msg" --interval 1 --require-success "$CTX" >"$W/out" 2>"$W/err" ) &
+  local tpid=$!
+  timeout 10 head -n 1 "$W/sleep.up" >/dev/null || bad "pr-land never reached its wait for CI"
+  kill -TERM "$tpid"
+  RC=0; wait "$tpid" || RC=$?
+  [ "$RC" != 0 ] && ok || bad "the interrupted land exited 0"
+  expect_count "$LADD" 1; expect_count "$LDEL" 1; expect_count "$MERGE7" 0
+  flock -n "$W/home/.local/state/orchestrate/land-o__r.lock" true && ok || bad "the lock is still held after the interrupt"
+  rm -f "$W/sleep.gate" "$W/sleep.up"; fin
+
+  case_ "pr-land: contexts from a file (comments and blank lines skipped)"
+  printf '# the contexts\n\n%s\n%s\n' "$CTX" "$CTX2" >"$W/ctxs"
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx2,status:"success"}]'; start
+  L --contexts-file "$W/ctxs"; expect_rc 0; expect_in out "merged $MC"
+  fin
+
+  case_ "pr-land: the base moving while CI ran starts again from the update; the second pass's head is merged"
+  lsc ".branches.main.commit_seq=[\$b1,\$b2,\$b2]"; start
+  LC; expect_rc 0; expect_in out "merged $MC"; expect_in err "starting again (attempt 2 of 3)"
+  expect_count "$UPD" 2; expect_count "$LADD" 2; expect_count "$LDEL" 1; expect_count "$MERGE7" 1
+  [ "$(posted_body "$MERGE7" | jq -r .head_commit_id)" = "$SHA3" ] && ok || bad "the merge did not name the second pass's head"
+  fin
+
+  case_ "pr-land: --attempts bounds the restarts: a base that always moves ends in an abort, label off, no merge"
+  lsc '.branches.main.commit_seq=[$b1,$b2,$b3,$b4]'; start
+  LC --attempts 2; expect_rc 1; expect_in err "moved during each of the 2 attempts"
+  expect_count "$UPD" 2; expect_count "$MERGE7" 0; expect_count "$LADD" 2; expect_count "$LDEL" 2
+  fin
+
+  case_ "pr-land: pr-merge refusing after the draft mark was dropped puts the title and the label back"
+  lsc '.prs["7"].title="WIP: Add thing (#12)" | .issue_labels["7"]=[{id:9,name:"final"}]
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"}]'; start
+  LC; expect_rc 1; expect_in err "aborted: pr-merge refused or failed"; expect_in err "final"
+  expect_count "$MERGE7" 0; expect_count "$PATCH7" 2; expect_count "$LDEL" 1
+  [ "$(grep -E "$PATCH7" "$W/log" | tail -n 1 | sed -e 's/^[A-Z]* [^ ]* body=//' -e 's/ auth=.*$//' | jq -r .title)" = "WIP: Add thing (#12)" ] && ok || bad "the title was not restored"
+  fin
+
+  case_ "pr-land: a merge request with an open outcome is exit 6 and nothing is cleaned up"
+  lsc '.merge_replies=[[500,"boom"]] | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"}]'; start
+  LC; expect_rc 6; expect_in err "the outcome is open"; expect_count "$LDEL" 0
+  fin
+
+  case_ "pr-land: a PR that is merged, not open, on another base or a label that does not exist is refused (3) before anything changes"
+  lsc '.prs["7"].state="closed"'; start; LC; expect_rc 3; expect_in err "not open"; expect_count "$UPD" 0; fin
+  lsc '.prs["7"].merged=true'; start; LC; expect_rc 3; expect_in err "already merged"; expect_count "$UPD" 0; fin
+  lsc '.prs["7"].base_ref="dev"'; start; LC; expect_rc 3; expect_in err "base branch is 'dev'"; expect_count "$UPD" 0; fin
+  lsc; start; LC --label nolabel; expect_rc 3; expect_in err "'nolabel' exists 0 times"; expect_count "$UPD" 0; fin
+
+  case_ "pr-land: usage errors send nothing"
+  lsc; start
+  run pr-land o/r 7 --base main --message-file "$W/msg"; expect_rc 2; expect_in err "at least one --require-success"
+  run pr-land o/r 7 --message-file "$W/msg" --context x --require-success x; expect_rc 2; expect_in err "--base is required"
+  run pr-land o/r 7 --base main --context x --require-success x; expect_rc 2; expect_in err "--message-file is required"
+  LC --attempts 0; expect_rc 2; expect_in err "--attempts"
+  LC --timeout x; expect_rc 2
+  run pr-land o/r 7 --base main --message-file "$W/msg" --contexts-file "$W/none"; expect_rc 2; expect_in err "contexts file"
+  expect_no_request; fin
+
+  case_ "pr-land: a second land of the same repository waits for the lock (held by the test) and then runs"
+  lsc; start
+  local lockdir="$W/home/.local/state/orchestrate"
+  mkdir -p "$lockdir"; mkfifo "$W/rel"
+  ( exec 8>>"$lockdir/land-o__r.lock"; flock 8; : >"$W/held"; read -r _ <"$W/rel" ) &
+  pid=$!
+  timeout 10 bash -c 'until [ -e "$1" ]; do read -r -t 0.05 _ <> <(:) || true; done' _ "$W/held" || bad "the test could not take the lock"
+  RC=0
+  ( cenv FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-land" o/r 7 --base main --message-file "$W/msg" --interval 1 --context "$CTX" --require-success "$CTX" >"$W/out" 2>"$W/err" ) &
+  local lpid=$!
+  # pr-land says it waits before it blocks: read that line (a hang guard of 10 s), never a timer
+  grep -m1 -q "holds the lock; waiting" < <(timeout 10 tail -n +1 -F "$W/err" 2>/dev/null || true) && ok || bad "pr-land did not say it waits for the lock"
+  expect_no_request   # nothing was sent while the lock is held
+  echo go >"$W/rel"; wait "$pid" 2>/dev/null || true
+  wait "$lpid" && RC=0 || RC=$?
+  expect_rc 0; expect_in out "merged $MC"; expect_count "$MERGE7" 1
+  fin
+
+  case_ "pr-wait --allow-skipped: skipped is green with it and red without it; --after-id ignores older statuses"
+  lsc '.statuses_by_sha[$sha]=[{id:1,context:$ctx,status:"skipped"}]'; start
+  run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 1; expect_rc 1; expect_in err "'$CTX' is skipped"
+  run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 1 --allow-skipped; expect_rc 0; expect_in out "all 1 context(s) are success"
+  run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 1 --allow-skipped --after-id 1; expect_rc 4; expect_in err "no status yet"
+  run pr-wait o/r 7 --sha "${SHA:0:7}" --context "$CTX" --timeout 0 --interval 1 --after-id x; expect_rc 2
+  fin
+
+  case_ "pr-merge --allow-skipped: a skipped context merges with it and is refused without it"
+  lsc '.statuses_by_sha[$sha]=[{id:1,context:$ctx,status:"skipped"}]'; start
+  M --context "$CTX"; expect_rc 3; expect_in err "is skipped, not success"; expect_count "$MERGE7" 0
+  M --context "$CTX" --allow-skipped; expect_rc 0; expect_in out "merged $MC"
+  fin
+}
+
 # ---------------------------------------------------------------- joblog
 g_joblog() {
   local out="$W/logs" i
@@ -1838,10 +2104,10 @@ g_envself() {
 }
 
 groups=("$@")
-[ ${#groups[@]} -gt 0 ] || groups=(lib open wait merge joblog sens envself)
+[ ${#groups[@]} -gt 0 ] || groups=(lib open wait merge land joblog sens envself)
 for g in "${groups[@]}"; do
   case $g in
-    lib) g_lib ;; open) g_open ;; wait) g_wait ;; merge) g_merge ;; joblog) g_joblog ;; sens) g_sens ;; envself) g_envself ;;
+    lib) g_lib ;; open) g_open ;; wait) g_wait ;; merge) g_merge ;; land) g_land ;; joblog) g_joblog ;; sens) g_sens ;; envself) g_envself ;;
     *) echo "run.sh: unknown group $g" >&2; exit 2 ;;
   esac
 done
