@@ -1620,10 +1620,10 @@ LBASE='{user:"agents",
  after_label:{"1":{statuses_by_sha:{($s2):[{id:1,context:$ctx,status:"failure"},{id:2,context:$ctx,status:"success"}]}},
               "2":{statuses_by_sha:{($s3):[{id:3,context:$ctx,status:"success"}]}}}}'
 # lsc FILTER: the land scenario with a jq filter applied
-# every status gets the target url of run 9 unless the case gave one; the runs of Actions (run 9 on each tested head) unless the case set them
-LNORM='(.statuses_by_sha |= with_entries(.value |= map(.target_url //= "http://ci.example/o/r/actions/runs/9/jobs/\(.id)")))
-  | (.after_label |= with_entries(.value |= (if has("statuses_by_sha") then .statuses_by_sha |= with_entries(.value |= map(.target_url //= "http://ci.example/o/r/actions/runs/9/jobs/\(.id)")) else . end)))
-  | .runs //= [{id:9,run_number:9,head_sha:$sha},{id:9,run_number:9,head_sha:$s2},{id:9,run_number:9,head_sha:$s3}]'
+# every status gets the target url of run 1677 unless the case gave one; the runs of Actions (run 1677 on each tested head) unless the case set them
+LNORM='(.statuses_by_sha |= with_entries(.value |= map(.target_url //= "http://ci.example/o/r/actions/runs/1677/jobs/\(.id)")))
+  | (.after_label |= with_entries(.value |= (if has("statuses_by_sha") then .statuses_by_sha |= with_entries(.value |= map(.target_url //= "http://ci.example/o/r/actions/runs/1677/jobs/\(.id)")) else . end)))
+  | .runs //= [{id:1677,run_number:1039,head_sha:$sha},{id:1677,run_number:1039,head_sha:$s2},{id:1677,run_number:1039,head_sha:$s3}]'
 lsc() { jq -n --arg sha "$SHA" --arg ctx "$CTX" --arg ctx2 "$CTX2" --arg s2 "$SHA2" --arg s3 "$SHA3" --arg b1 "$B1" --arg b2 "$B2" --arg b3 "$B3" --arg b4 "$B4" "$LBASE | ${1:-.} | $LNORM" >"$W/scn.json"; }
 L() { run pr-land o/r 7 --base main --message-file "$W/msg" --interval 1 --require-success "$CTX" "$@"; }
 LC() { L --context "$CTX" "$@"; }
@@ -1752,18 +1752,18 @@ g_land() {
   fin
 
   case_ "pr-land: statuses from two runs (a stray label event posted over this run's) abort; no merge"
-  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx2,status:"success",target_url:"http://ci.example/o/r/actions/runs/10/jobs/3"}]'; start
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx2,status:"success",target_url:"http://ci.example/o/r/actions/runs/1678/jobs/3"}]'; start
   LC --context "$CTX2"; expect_rc 1; expect_in err "more than one run"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
   fin
 
   case_ "pr-land: a run of another commit (the stale pull ref; the runs of the head do not list it) aborts, however green its statuses"
-  lsc '.runs=[{id:9,run_number:9,head_sha:$sha}]'; start
-  LC; expect_rc 1; expect_in err "run 9 is not a run of"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  lsc '.runs=[{id:1677,run_number:1039,head_sha:$sha}]'; start
+  LC; expect_rc 1; expect_in err "run 1677 is not a run of"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
   fin
 
   case_ "pr-land: statuses whose run is not a run of the head, or that carry no run, abort"
-  lsc '.runs=[{id:10,run_number:10,head_sha:$s2}]'; start
-  LC; expect_rc 1; expect_in err "run 9 is not a run of"; expect_count "$MERGE7" 0
+  lsc '.runs=[{id:1678,run_number:1040,head_sha:$s2}]'; start
+  LC; expect_rc 1; expect_in err "run 1677 is not a run of"; expect_count "$MERGE7" 0
   fin
   lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success",target_url:""}]'; start
   LC; expect_rc 1; expect_in err "has no run in its target url"; expect_count "$MERGE7" 0
