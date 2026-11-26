@@ -49,6 +49,11 @@ The scenario (JSON) holds:
                     its issue; DELETE /issues/<n>/labels/<id> removes one; PATCH /pulls/<n> {title} sets the title.
   branches          {"<name>": {protected, commit_seq: [sha, ..]}}: with commit_seq the branch answers
                     commit.id = the entry of the k-th read of that branch (the last repeats)
+  up_to_date        true: the base is already in the PR branch: GET /compare/<a>...<b> answers total_commits 0 (else
+                    compare_total, default 1) and an update request answers HTTP 500 "HeadBranch <ref> is up to date",
+                    as Gitea 28.4 does (update_replies is not used then)
+  pull_ref_seq      [sha, ..]: GET /git/refs/pull/<n>/head answers [{ref, object:{sha}}] with the entry of the k-th read (the
+                    last repeats); without it the sha is the PR's head_sha (the ref has caught up)
   cap               page size cap (default 50)
 """
 import json, os, re, socket, sys, urllib.parse
@@ -60,7 +65,7 @@ S = json.load(open(scn_path))
 S.setdefault("cap", 50)
 S.setdefault("user", "agents")
 S.setdefault("merge_replies", [[200, ""]])
-state = {"landing": None, "update_i": 0, "label_i": 0, "branch_reads": {}, "fail_n": {}, "merge_i": 0, "status_i": 0, "sr_i": 0, "pr_reads": {}, "next_pr": 100}
+state = {"ref_i": 0, "landing": None, "update_i": 0, "label_i": 0, "branch_reads": {}, "fail_n": {}, "merge_i": 0, "status_i": 0, "sr_i": 0, "pr_reads": {}, "next_pr": 100}
 V = "/api/v1"
 
 
@@ -203,11 +208,24 @@ class H(BaseHTTPRequestHandler):
                 i = state["branch_reads"].get(name, 0); state["branch_reads"][name] = i + 1
                 out["commit"] = {"id": br["commit_seq"][min(i, len(br["commit_seq"]) - 1)]}
             return self.send(200, out)
+        r = re.match(r"^/compare/([0-9a-f]+)\.\.\.([0-9a-f]+)$", rest)
+        if method == "GET" and r:
+            n_ = 0 if S.get("up_to_date") else S.get("compare_total", 1)
+            return self.send(200, {"total_commits": n_, "commits": []})
+        r = re.match(r"^/git/refs/pull/(\d+)/head$", rest)
+        if method == "GET" and r:
+            if r.group(1) not in S["prs"]:
+                return self.send(404, {"message": "no such ref"})
+            seq = S.get("pull_ref_seq") or [S["prs"][r.group(1)].get("head_sha", "a" * 40)]
+            sha_ = seq[min(state["ref_i"], len(seq) - 1)]; state["ref_i"] += 1
+            return self.send(200, [{"ref": "refs/pull/%s/head" % r.group(1), "object": {"sha": sha_, "type": "commit"}}])
         r = re.match(r"^/pulls/(\d+)/update$", rest)
         if method == "POST" and r:
             if r.group(1) not in S["prs"]:
                 return self.send(404, {"message": "pull request does not exist"})
             state["update_i"] += 1
+            if S.get("up_to_date"):
+                return self.send(500, {"message": "HeadBranch %s is up to date" % S["prs"][r.group(1)].get("head_ref", "feat")})
             reps = S.get("update_replies", [[200, ""]])
             code, msg = reps[min(state["update_i"], len(reps)) - 1][:2]
             if code < 300 and S.get("update_head"):

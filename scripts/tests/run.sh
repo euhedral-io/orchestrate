@@ -97,6 +97,9 @@ cat >"$W/bin/sleep" <<SHIM
 printf '%s\\n' "\$*" >>"$W/sleeps"
 mapfile -t _l <"$W/sleeps"
 if [ "\${#_l[@]}" -gt 200 ]; then echo "sleep shim: more than 200 pauses" >&2; : >>"$W/sleep.cap"; exit 1; fi
+# a case that wants to interrupt a script while it waits makes the fifos sleep.gate and sleep.up: the shim then announces the
+# pause on sleep.up and blocks on sleep.gate (an event, not a timer)
+if [ -p "$W/sleep.gate" ]; then echo up >"$W/sleep.up"; read -r _ <"$W/sleep.gate"; fi
 exit 0
 SHIM
 chmod +x "$W/bin/curl" "$W/bin/jq" "$W/bin/sleep"
@@ -1617,7 +1620,11 @@ LBASE='{user:"agents",
  after_label:{"1":{statuses_by_sha:{($s2):[{id:1,context:$ctx,status:"failure"},{id:2,context:$ctx,status:"success"}]}},
               "2":{statuses_by_sha:{($s3):[{id:3,context:$ctx,status:"success"}]}}}}'
 # lsc FILTER: the land scenario with a jq filter applied
-lsc() { jq -n --arg sha "$SHA" --arg ctx "$CTX" --arg ctx2 "$CTX2" --arg s2 "$SHA2" --arg s3 "$SHA3" --arg b1 "$B1" --arg b2 "$B2" --arg b3 "$B3" --arg b4 "$B4" "$LBASE | ${1:-.}" >"$W/scn.json"; }
+# every status gets the target url of run 9 unless the case gave one; the runs of Actions (run 9 on each tested head) unless the case set them
+LNORM='(.statuses_by_sha |= with_entries(.value |= map(.target_url //= "http://ci.example/o/r/actions/runs/9/jobs/\(.id)")))
+  | (.after_label |= with_entries(.value |= (if has("statuses_by_sha") then .statuses_by_sha |= with_entries(.value |= map(.target_url //= "http://ci.example/o/r/actions/runs/9/jobs/\(.id)")) else . end)))
+  | .runs //= [{id:9,run_number:9,head_sha:$sha},{id:9,run_number:9,head_sha:$s2},{id:9,run_number:9,head_sha:$s3}]'
+lsc() { jq -n --arg sha "$SHA" --arg ctx "$CTX" --arg ctx2 "$CTX2" --arg s2 "$SHA2" --arg s3 "$SHA3" --arg b1 "$B1" --arg b2 "$B2" --arg b3 "$B3" --arg b4 "$B4" "$LBASE | ${1:-.} | $LNORM" >"$W/scn.json"; }
 L() { run pr-land o/r 7 --base main --message-file "$W/msg" --interval 1 --require-success "$CTX" "$@"; }
 LC() { L --context "$CTX" "$@"; }
 # line_of PATTERN: the number of the first request line that matches; expect_order A B: A is requested before B
@@ -1653,10 +1660,18 @@ g_land() {
   expect_count "$LADD" 0; expect_count "$LDEL" 0; expect_count "$PATCH7" 0; expect_count "$MERGE7" 0
   fin
 
-  case_ "pr-land: an update that says the branch is already up to date goes on; another update error aborts"
-  lsc '.update_replies=[[422,"The pull request branch is already up to date"]] | .update_head=[]'; start
-  LC --timeout 0; expect_rc 1; expect_count "$LADD" 1   # the head did not change: its only status is an earlier run's, which does not count
-  expect_count "$MERGE7" 0; fin
+  case_ "pr-land: a branch with nothing behind (Gitea answers its update with HTTP 500 up to date) is not updated and lands"
+  lsc '.up_to_date=true | .update_head=[] | .after_label["1"].statuses_by_sha={($sha):[{id:1,context:$ctx,status:"failure"},{id:2,context:$ctx,status:"success"}]}'; start
+  LC; expect_rc 0; expect_in out "merged $MC"; expect_count "$UPD" 0; expect_count "$LADD" 1; expect_count "$MERGE7" 1
+  [ "$(posted_body "$MERGE7" | jq -r .head_commit_id)" = "$SHA" ] && ok || bad "the merge did not name the head"
+  fin
+
+  case_ "pr-land: an update answering up to date after all (a race with the compare) is not an error"
+  lsc '.update_replies=[[500,"HeadBranch feat is up to date"]] | .update_head=[] | .after_label["1"].statuses_by_sha={($sha):[{id:1,context:$ctx,status:"failure"},{id:2,context:$ctx,status:"success"}]}'; start
+  LC; expect_rc 0; expect_count "$UPD" 1; expect_count "$MERGE7" 1
+  fin
+
+  case_ "pr-land: another update error aborts"
   lsc '.update_replies=[[500,"boom"]]'; start
   LC; expect_rc 1; expect_in err "the update of the PR branch failed"; expect_count "$LADD" 0; expect_count "$MERGE7" 0; fin
 
@@ -1724,6 +1739,49 @@ g_land() {
   LC --context "$CTX2" --timeout 0; expect_rc 1; expect_in err "did not finish"; expect_count "$MERGE7" 0
   fin
 
+  case_ "pr-land: the pull ref lags behind the head: the label is added only after the ref equals the head"
+  lsc '.pull_ref_seq=[$sha,$sha,$s2]'; start
+  LC; expect_rc 0; expect_in out "merged $MC"; expect_count '^GET /api/v1/repos/o/r/git/refs/pull/7/head ' 3
+  [ "$(head -n "$(line_of "$LADD")" "$W/log" | grep -c 'git/refs/pull/7/head')" = 3 ] && ok || bad "the label was added before the ref caught up"
+  expect_sleeps "1 1"
+  fin
+
+  case_ "pr-land: the pull ref never catches up: aborts naming the ref, no label, no merge"
+  lsc '.pull_ref_seq=[$sha]'; start
+  LC --ref-timeout 0; expect_rc 1; expect_in err "refs/pull/7/head never became"; expect_count "$LADD" 0; expect_count "$LDEL" 0; expect_count "$MERGE7" 0
+  fin
+
+  case_ "pr-land: statuses from two runs (a stray label event posted over this run's) abort; no merge"
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx2,status:"success",target_url:"http://ci.example/o/r/actions/runs/10/jobs/3"}]'; start
+  LC --context "$CTX2"; expect_rc 1; expect_in err "more than one run"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  fin
+
+  case_ "pr-land: a run of another commit (the stale pull ref; the runs of the head do not list it) aborts, however green its statuses"
+  lsc '.runs=[{id:9,run_number:9,head_sha:$sha}]'; start
+  LC; expect_rc 1; expect_in err "run 9 is not a run of"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  fin
+
+  case_ "pr-land: statuses whose run is not a run of the head, or that carry no run, abort"
+  lsc '.runs=[{id:10,run_number:10,head_sha:$s2}]'; start
+  LC; expect_rc 1; expect_in err "run 9 is not a run of"; expect_count "$MERGE7" 0
+  fin
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success",target_url:""}]'; start
+  LC; expect_rc 1; expect_in err "has no run in its target url"; expect_count "$MERGE7" 0
+  fin
+
+  case_ "pr-land: an interrupt (TERM) while waiting for CI runs the cleanup: label removed, no merge, lock free"
+  lsc '.after_label={}'; start
+  mkfifo "$W/sleep.gate" "$W/sleep.up"
+  ( exec "${CENV[@]}" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 30 "$SCRIPTS/pr-land" o/r 7 --base main --message-file "$W/msg" --interval 1 --require-success "$CTX" >"$W/out" 2>"$W/err" ) &
+  local tpid=$!
+  timeout 10 head -n 1 "$W/sleep.up" >/dev/null || bad "pr-land never reached its wait for CI"
+  kill -TERM "$tpid"
+  RC=0; wait "$tpid" || RC=$?
+  [ "$RC" != 0 ] && ok || bad "the interrupted land exited 0"
+  expect_count "$LADD" 1; expect_count "$LDEL" 1; expect_count "$MERGE7" 0
+  flock -n "$W/home/.local/state/orchestrate/land-o__r.lock" true && ok || bad "the lock is still held after the interrupt"
+  rm -f "$W/sleep.gate" "$W/sleep.up"; fin
+
   case_ "pr-land: contexts from a file (comments and blank lines skipped)"
   printf '# the contexts\n\n%s\n%s\n' "$CTX" "$CTX2" >"$W/ctxs"
   lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx2,status:"success"}]'; start
@@ -1783,7 +1841,7 @@ g_land() {
   ( cenv FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$SCRIPTS/pr-land" o/r 7 --base main --message-file "$W/msg" --interval 1 --context "$CTX" --require-success "$CTX" >"$W/out" 2>"$W/err" ) &
   local lpid=$!
   # pr-land says it waits before it blocks: read that line (a hang guard of 10 s), never a timer
-  timeout 10 tail -n +1 -F "$W/err" 2>/dev/null | grep -m1 -q "holds the lock; waiting" && ok || bad "pr-land did not say it waits for the lock"
+  grep -m1 -q "holds the lock; waiting" < <(timeout 10 tail -n +1 -F "$W/err" 2>/dev/null || true) && ok || bad "pr-land did not say it waits for the lock"
   expect_no_request   # nothing was sent while the lock is held
   echo go >"$W/rel"; wait "$pid" 2>/dev/null || true
   wait "$lpid" && RC=0 || RC=$?
