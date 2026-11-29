@@ -4,8 +4,8 @@
 #   1. ~/.config/orchestrate/<project>.env  - the per-machine config (never in the repo); the integration
 #      branch is the remote's default branch, the gate and local checks are guessed from the build files
 #   2. <work>/coord/RULES.md                - the project's own rules, a skeleton to fill with its facts
-#   (the four shared agent types ~/.claude/agents/orch-*.md are the same for every project: make-agent-types.sh
-#   writes them once; init.sh only checks that they exist)
+#   (the four shared orch-* role definitions are the same for every project and configured once via your
+#   harness adapter under adapters/; see adapters/README.md)
 # Rerunning is safe: an existing config or RULES.md is kept as it is. Env overrides: ORCH_PROJECT (the
 # config name and, under euhedral/, the default issue project; default the repo's basename), ORCH_GATE, ORCH_LOCAL_CHECKS.
 set -euo pipefail
@@ -80,7 +80,14 @@ else
 fi
 
 # Agent worktrees live inside the repo by default: keep them out of git status without a commit.
-wts=${ORCH_WORKTREES:-${ORCH_REPO:-$root}/.claude/worktrees}
+wts=${ORCH_WORKTREES:-}
+if [ -z "$wts" ]; then
+  if [ -d "${ORCH_REPO:-$root}/.claude/worktrees" ] && [ ! -d "${ORCH_REPO:-$root}/.worktrees" ]; then
+    wts=${ORCH_REPO:-$root}/.claude/worktrees
+  else
+    wts=${ORCH_REPO:-$root}/.worktrees
+  fi
+fi
 case $wts in "$root"/*)
   rel=/${wts#"$root"/}/
   if ! git -C "$root" check-ignore -q "${wts#"$root"/}/x" 2>/dev/null; then
@@ -88,10 +95,7 @@ case $wts in "$root"/*)
   fi ;;
 esac
 
-if [ ! -e "${ORCH_AGENTS_DIR:-$HOME/.claude/agents}/orch-implementer.md" ]; then
-  echo "the shared agent types are missing: run $here/make-agent-types.sh once (the same four types serve every project)"
-fi
 echo "issue project: ${ORCH_ISSUE_PROJECT:-euhedral/$name}"
 echo "next: fill $rules with $name's facts and then new-task.sh <task> (its brief ends with the rules block that brief-rules.sh renders from RULES.md)"; echo "(check $cfg too)"
 echo "set ORCH_AGENT_SUFFIX in $cfg to the first 8 characters of the coordinator's session id (it holds a timestamp now): agent names are <task>-<suffix>, and unique names are a global rule"
-echo "(the first agent file in a new ~/.claude/agents may need a Claude Code restart before the types are listed)"
+echo "configure your harness adapter once for all projects (see $here/../adapters/README.md; for Claude Code, run $here/../adapters/claude-code/make-agent-types.sh)"

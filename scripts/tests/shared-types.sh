@@ -237,8 +237,10 @@ group_render() {
   runin "$CFG" -- bash "$S/new-task.sh" t-impl
   eq "$RC" 0
   f=$W/work/coord/t-impl-brief.md
-  check "worktree made" test -d "$W/repo/.claude/worktrees/t-impl"
+  check "worktree made at generic default" test -d "$W/repo/.worktrees/t-impl"
   hasnt "$f" "{{"
+  has "$f" "references/agent-rules.md"
+  hasnt "$f" "~/.claude/skills/orchestrate"
   has "$f" "<!-- orch-rules project=demo sha=$bsha rules=$sha -->"
   has "$f" "$RULES_BODY"
   case $(sed -n 1p "$f") in *"$f"*"re-read it"*"NOTES.md"*) ok ;; *) bad "implementer brief: line 1 must name its copy and say re-read" ;; esac
@@ -247,15 +249,28 @@ group_render() {
   mv "$W/work/coord/RULES.md" "$W/work/coord/RULES.md.k"
   runin "$CFG" -- bash "$S/new-task.sh" t-norules
   [ "$RC" != 0 ] && ok || bad "new-task without RULES.md must fail"
-  [ ! -e "$W/repo/.claude/worktrees/t-norules" ] && ok || bad "no worktree may be left behind"
+  [ ! -e "$W/repo/.worktrees/t-norules" ] && ok || bad "no worktree may be left behind"
   mv "$W/work/coord/RULES.md.k" "$W/work/coord/RULES.md"
+  # backward-compat: if .claude/worktrees exists and .worktrees does not, lib.sh uses .claude/worktrees
+  mkdir -p "$W/repo2/.claude/worktrees"
+  git -C "$W/repo2" init -q -b main
+  git -C "$W/repo2" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+  sed "s|$W/repo|$W/repo2|g" "$W/cfg/demo.env" > "$W/cfg/demo2.env"
+  runin "ORCH_CONFIG=$W/cfg/demo2.env" -- bash "$S/new-task.sh" t-legacy
+  eq "$RC" 0
+  check "legacy .claude/worktrees preserved when present" test -d "$W/repo2/.claude/worktrees/t-legacy"
   # the templates: every first line names the copy and says to re-read it
   for f in brief review-brief runner-brief design-brief; do
     case $(sed -n 1p "$S/../assets/$f.md") in *'{{BRIEF}}'*'re-read'*) ok ;; *) bad "assets/$f.md line 1 lacks {{BRIEF}} and re-read" ;; esac
     eq "$(tail -n 1 "$S/../assets/$f.md")" "{{PROJECT_RULES}}"
   done
-  rules=$(grep -rl '/tmp' "$S"/brief-rules.sh "$S"/new-brief.sh "$S"/new-task.sh "$S"/brief-check.sh "$S"/make-agent-types.sh 2>/dev/null || true)
+  rules=$(grep -rl '/tmp' "$S"/brief-rules.sh "$S"/new-brief.sh "$S"/new-task.sh "$S/../adapters/claude-code"/brief-check.sh "$S/../adapters/claude-code"/make-agent-types.sh 2>/dev/null || true)
   [ -z "$rules" ] && ok || bad "these scripts mention /tmp: $rules"
+  # core docs and templates stay harness-agnostic (no Claude model or tool lock-in)
+  local core_hits
+  core_hits=$(grep -rniE '\b(sonnet|opus|haiku|fable|AskUserQuestion|ToolSearch|TaskStop|SendMessage|SubagentHandback|omitClaudeMd|autoCompactWindow|CLAUDE\.md)\b' \
+    "$S/../SKILL.md" "$S/../README.md" "$S/../references" "$S/../assets" 2>/dev/null || true)
+  [ -z "$core_hits" ] && ok || bad "core docs/assets contain Claude-specific terms: $core_hits"
 }
 
 group_types() {
@@ -286,7 +301,7 @@ group_types() {
   has "$out/orch-designer.md" "WebSearch, WebFetch"
   hasnt "$out/orch-reviewer.md" "Edit, Write"
   hasnt "$out/orch-reviewer.md" "tools: Read, Edit"
-  hasnt "$out/orch-runner.md" "LSP"
+  has "$out/orch-runner.md" "LSP, SubagentHandback"
   has "$out/orch-implementer.md" "LSP, SubagentHandback"
   # an environment file overrides the defaults
   printf 'ORCH_IMPL_MODEL=opus\nORCH_LIGHT_EFFORT=low\nORCH_AGENT_MCP="gitea"\n' > "$W/agents.env"
