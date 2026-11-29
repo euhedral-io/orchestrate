@@ -1,6 +1,6 @@
 {{PROJECT}}, worktree `{{WORKTREE}}`, branch `{{BRANCH}}` (on {{BASE}}). Agent name `{{AGENT}}`. Scratch: `{{SCRATCH}}`. Build target: `{{TARGET}}`. This brief is also at `{{BRIEF}}`: re-read it (the project's rules are at its end) and your `NOTES.md` after a context compaction.
 
-If you were not launched as an `orch-*` agent type (it is missing from the Agent list), read `~/.claude/skills/orchestrate/references/agent-rules.md` first: it holds the rules every agent follows.
+If your harness did not load the general agent rules into your system prompt (e.g. you were not launched as a pre-configured `orch-*` role), read `{{AGENT_RULES}}` first: it holds the rules every agent follows.
 
 ## Goal
 (one or two sentences: what the user would notice)

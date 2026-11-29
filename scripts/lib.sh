@@ -14,7 +14,14 @@ orch_load() {
   . "$cfg"
   : "${ORCH_REPO:=${root:?ORCH_REPO must be set in $cfg}}"; : "${ORCH_WORK:?ORCH_WORK (the scratch/targets root) must be set in $cfg}"
   : "${ORCH_COORD:=$ORCH_WORK/coord}"; : "${ORCH_TARGETS:=$ORCH_WORK/targets}"
-  : "${ORCH_WORKTREES:=$ORCH_REPO/.claude/worktrees}"; : "${ORCH_BRANCH_PREFIX:=arch/}"
+  if [ -z "${ORCH_WORKTREES:-}" ]; then
+    if [ -d "$ORCH_REPO/.claude/worktrees" ] && [ ! -d "$ORCH_REPO/.worktrees" ]; then
+      ORCH_WORKTREES=$ORCH_REPO/.claude/worktrees
+    else
+      ORCH_WORKTREES=$ORCH_REPO/.worktrees
+    fi
+  fi
+  : "${ORCH_BRANCH_PREFIX:=arch/}"
   : "${ORCH_INTEGRATION_BRANCH:=main}"; : "${ORCH_INTEGRATION_WORKTREE:=$ORCH_REPO}"
   : "${ORCH_AGENT_SUFFIX:=$(whoami)}"; : "${ORCH_CAP:=2}"
   : "${ORCH_ISSUE_PROJECT:=euhedral/${ORCH_PROJECT:-$(basename "$ORCH_REPO")}}"
