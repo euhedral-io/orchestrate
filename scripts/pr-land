@@ -33,20 +33,20 @@
 #     default 3; then abort); otherwise drop the draft mark (a title prefix WIP:, [WIP], Draft: or [Draft]) and run
 #     pr-merge --sha H with the same contexts and --allow-skipped. pr-merge's exit code and output are the result: 0 and
 #     "merged <sha>" when it merged.
-# Red, cancelled, timed out, interrupted (INT, TERM, HUP run the same cleanup), or any error at steps 2 to 6: the label is
+# Red, canceled, timed out, interrupted (INT, TERM, HUP run the same cleanup), or any error at steps 2 to 6: the label is
 # removed, the PR stays open, a draft mark that pr-land took off is put back (the title as it was), and the exit code is 1
 # with one line "aborted: ..." and, for a context that is not green, "  <context>: <state> <target url>" (a run that was
-# cancelled leaves failure or pending statuses: failure is red at once, pending ends at the timeout; both abort). There is
+# canceled leaves failure or pending statuses: failure is red at once, pending ends at the timeout; both abort). There is
 # no retry of a red run. There is no merge path but pr-merge, with --sha H, so nothing merges unless every context is
 # success (or skipped) on the head that was tested, from one run of that head, and the sentinels are success.
 # A conflict or a refusal before step 4 changes nothing. Statuses are read by numeric id and the newest per context counts.
 # A label event for another label (or a removal) posts skipped statuses and a failing land-guard of its own, from another
 # run: the baseline and the one-run check keep them out of this run's reading. The concurrency group of a repository's
-# workflow does not stop such a run from posting; it only stops it from cancelling the land run.
+# workflow does not stop such a run from posting; it only stops it from canceling the land run.
 #
 # Exit codes:
 #   0  landed ("merged <sha>" on stdout, from pr-merge)
-#   1  aborted: the PR was not merged by this call and is open (conflict, red, cancelled, timeout, the base moved
+#   1  aborted: the PR was not merged by this call and is open (conflict, red, canceled, timeout, the base moved
 #      --attempts times, pr-merge refused, an HTTP or network error); the label is off again
 #   2  usage error; a refused argument, token file or forge URL; jq, curl or flock missing; xtrace
 #   3  refused before anything changed: the PR is not open, is merged, has another base, or the label is unknown

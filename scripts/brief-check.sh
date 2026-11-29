@@ -34,7 +34,7 @@ psha=$(printf '%s' "$marker" | sed -n 's/.* sha=\([0-9a-f]*\) .*/\1/p')
 bsha=$(printf '%s\n' "$prompt" | awk '/^<!-- orch-rules /{f=1;next} /^<!-- \/orch-rules -->$/{exit} f' |
   awk 'NF{while(n>0){print "";n--}print;next}{n++}' | sha256sum 2>/dev/null | cut -d' ' -f1)
 [ -n "$bsha" ] || exit 0
-[ "$bsha" = "$psha" ] || deny "the rules block in the prompt is not the one that was rendered (truncated, summarised or edited)."
+[ "$bsha" = "$psha" ] || deny "the rules block in the prompt is not the one that was rendered (truncated, summarized or edited)."
 
 if [ "${ORCH_BRIEF_CHECK_SHA:-}" = 1 ]; then
   project=$(printf '%s' "$marker" | sed -n 's/.* project=\([A-Za-z0-9_.-]*\) .*/\1/p')

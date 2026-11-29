@@ -4,7 +4,7 @@
 The coordinator holds the whole picture (the user's rules, the plan, what is running) and so is the worst person to implement: it would carry its assumptions into the code. The implementer sees only the brief, so the brief must be complete. The reviewer never sees the implementer's reasoning, only the diff and the claims, which is why its findings are independent. Follow-ups go to the implementer because it has the context; a reviewer never fixes.
 
 ## Picking work
-User-visible first: crashes, hangs, leaks, wasted memory, wrong output, stutter, failed seeks/switches, settings that don't apply. Then structural blockers of the plan the user chose. Then the plan's steps. Micro-optimisations the user cannot perceive are not work; a gate that fails on noise is noise to fix, not a hunt to run.
+User-visible first: crashes, hangs, leaks, wasted memory, wrong output, stutter, failed seeks/switches, settings that don't apply. Then structural blockers of the plan the user chose. Then the plan's steps. Micro-optimizations the user cannot perceive are not work; a gate that fails on noise is noise to fix, not a hunt to run.
 
 ## The brief
 Write it as the only context the agent has. The project's RULES.md ends every rendered brief (`new-task.sh` for an implementer, `new-brief.sh <review|run|design> <task>` for the others), and `brief-check.sh` refuses an `orch-*` launch without it; keep the brief to the task: goal, facts (file:line, numbers), do, don't, tests, local checks, issues, report.

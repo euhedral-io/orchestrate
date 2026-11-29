@@ -320,7 +320,7 @@ g_lib() {
   done
   rm -f "$W/b sp*"; fin
 
-  case_ "a ~/.jq that redefines index does not let a PR labelled final merge (jq loads no ~/.jq)"
+  case_ "a ~/.jq that redefines index does not let a PR labeled final merge (jq loads no ~/.jq)"
   sc '.prs["7"].labels=[{name:"final"}]'; start
   printf 'def index($i): null;\n' >"$W/home/.jq"
   M --context "$CTX"; expect_rc 3; expect_in err "final"; expect_no_merge
@@ -1003,7 +1003,7 @@ g_merge() {
   done
   fin
 
-  case_ "FUNCNEST from the caller (1 to 6) drops no check: a PR labelled final is refused, with --no-checks and with --context"
+  case_ "FUNCNEST from the caller (1 to 6) drops no check: a PR labeled final is refused, with --no-checks and with --context"
   local fn how
   for fn in 1 2 3 4 5 6; do
     for how in --no-checks "--context=$CTX"; do
@@ -1682,13 +1682,13 @@ g_land() {
   expect_count "$LDEL" 1; expect_order "$LADD" "$LDEL"; expect_count "$PATCH7" 0; expect_count "$MERGE7" 0
   fin
 
-  case_ "pr-land: a cancelled run (failure and still-pending jobs) aborts, every bad context named, no merge"
+  case_ "pr-land: a canceled run (failure and still-pending jobs) aborts, every bad context named, no merge"
   lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"failure",target_url:"http://ci.example/run/9/jobs/1"},{id:3,context:$ctx2,status:"pending",target_url:"http://ci.example/run/9/jobs/2"}]'; start
   LC --context "$CTX2"; expect_rc 1; expect_in err "aborted: CI is not green"; expect_in err "$CTX: failure http://ci.example/run/9/jobs/1"
   expect_count "$LDEL" 1; expect_count "$MERGE7" 0
   fin
 
-  case_ "pr-land: a run that never reports (cancelled before its jobs started) ends at the timeout: label removed, no merge"
+  case_ "pr-land: a run that never reports (canceled before its jobs started) ends at the timeout: label removed, no merge"
   lsc '.after_label={}'; start
   LC --timeout 0; expect_rc 1; expect_in err "did not finish"; expect_in err "$CTX: no status yet"
   expect_count "$LDEL" 1; expect_count "$MERGE7" 0

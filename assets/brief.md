@@ -18,7 +18,7 @@ If you were not launched as an `orch-*` agent type (it is missing from the Agent
 (each new test fails on the old code where that makes sense; say which)
 
 ## Local checks
-(what passes before you push: format, lint, the unit tests of what you changed; at most one short end-to-end run of the changed behaviour, named here, once, at the end. The merge gate is the coordinator's, once, at the merge: do not run it. A measurement task names its runs here as the task itself, at one size.)
+(what passes before you push: format, lint, the unit tests of what you changed; at most one short end-to-end run of the changed behavior, named here, once, at the end. The merge gate is the coordinator's, once, at the merge: do not run it. A measurement task names its runs here as the task itself, at one size.)
 
 ## Issues
 Issues <references> are claimed in your name by the coordinator.
