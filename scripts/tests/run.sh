@@ -1624,6 +1624,7 @@ LBASE='{user:"agents",
 LNORM='(.statuses_by_sha |= with_entries(.value |= map(.target_url //= "http://ci.example/o/r/actions/runs/1677/jobs/\(.id)")))
   | (.after_label |= with_entries((.key | tonumber + 1676) as $r | .value |= ((if has("statuses_by_sha") then .statuses_by_sha |= with_entries(.value |= map(.target_url //= "http://ci.example/o/r/actions/runs/\($r)/jobs/\(.id)")) else . end)
      | .runs //= [{id:$r,head_sha:$sha,status:"completed"},{id:$r,head_sha:$s2,status:"completed"},{id:$r,head_sha:$s3,status:"completed"}])))
+  | (.after_status_reads //= {} | .after_status_reads |= with_entries(.value |= (if has("statuses_by_sha") then .statuses_by_sha |= with_entries(.value |= map(.target_url //= "http://ci.example/o/r/actions/runs/1677/jobs/\(.id)")) else . end)))
   | .runs //= []'
 lsc() { jq -n --arg sha "$SHA" --arg ctx "$CTX" --arg ctx2 "$CTX2" --arg s2 "$SHA2" --arg s3 "$SHA3" --arg b1 "$B1" --arg b2 "$B2" --arg b3 "$B3" --arg b4 "$B4" "$LBASE | ${1:-.} | $LNORM" >"$W/scn.json"; }
 L() { run pr-land o/r 7 --base main --message-file "$W/msg" --interval 1 --require-success "$CTX" "$@"; }
@@ -1773,20 +1774,34 @@ g_land() {
   LC --timeout 0; expect_rc 1; expect_in err "did not finish"; expect_count "$MERGE7" 0
   fin
 
-  case_ "pr-land: a late failing land-guard of the label removal's run (after the baseline) does not abort a green land"
+  case_ "pr-land: the label removal's run posts a failing land-guard after the baseline and before this run's success: ignored, the land merges"
   lsc '.issue_labels["7"]=[{id:5,name:"land"}] | .prs["7"].labels=[{id:5,name:"land"}]
     | .runs=[{id:1670,head_sha:$s2,status:"completed",conclusion:"failure"}]
-    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"failure",target_url:"http://ci.example/o/r/actions/runs/1670/jobs/1"},{id:3,context:$ctx,status:"success"}]'; start
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"failure",target_url:"http://ci.example/o/r/actions/runs/1670/jobs/1"}]
+    | .after_status_reads={"2":{statuses_by_sha:{($s2):[{id:2,context:$ctx,status:"failure",target_url:"http://ci.example/o/r/actions/runs/1670/jobs/1"},{id:3,context:$ctx,status:"success"}]}}}'; start
   LC; expect_rc 0; expect_in out "merged $MC"; expect_count "$MERGE7" 1; expect_count "$LDEL" 1
   expect_count '^POST .*/actions/runs/[0-9]+/cancel' 0
   fin
 
+  case_ "pr-land: another run's status newer than this run's success (the forge's merge would read it) ends the land red, naming the context; label off, no merge"
+  lsc '.runs=[{id:1670,head_sha:$s2,status:"completed",conclusion:"failure"}]
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"failure",target_url:"http://ci.example/o/r/actions/runs/1670/jobs/1"}]'; start
+  LC; expect_rc 1; expect_in err "the newest status of '$CTX'"; expect_in err "from run 1677"
+  expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  fin
+
   case_ "pr-land: an earlier run still live on the head that keeps posting failures is canceled and waited for; the land merges on its own run"
   lsc '.runs=[{id:1500,head_sha:$s2,status:"in_progress",cancel_reads:2}]
-    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"failure",target_url:"http://ci.example/o/r/actions/runs/1500/jobs/1"},{id:3,context:$ctx,status:"success"}]'; start
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"failure",target_url:"http://ci.example/o/r/actions/runs/1500/jobs/1"}]
+    | .after_status_reads={"2":{statuses_by_sha:{($s2):[{id:2,context:$ctx,status:"failure",target_url:"http://ci.example/o/r/actions/runs/1500/jobs/1"},{id:3,context:$ctx,status:"success"}]}}}'; start
   LC; expect_rc 0; expect_in out "merged $MC"; expect_count "$MERGE7" 1
   expect_count '^POST /api/v1/repos/o/r/actions/runs/1500/cancel ' 1; expect_order '^POST .*/runs/1500/cancel' "$LADD"
-  expect_sleeps "1 1 1"   # the polls while run 1500 wound down
+  expect_sleeps "1 1 1 1"   # three polls while run 1500 wound down, one of pr-wait before the own success
+  fin
+
+  case_ "pr-land: a server that ignores the head_sha filter: runs of other shas are neither canceled nor taken for this land's run"
+  lsc '.runs_ignore_head_filter=true | .runs=[{id:1600,head_sha:("f"*40),status:"completed"},{id:1800,head_sha:("f"*40),status:"in_progress",stays_live:true}]'; start
+  LC; expect_rc 0; expect_in out "merged $MC"; expect_count '^POST .*/actions/runs/[0-9]+/cancel' 0
   fin
 
   case_ "pr-land: a run that never stops aborts at the poll bound naming it: label off, no merge"

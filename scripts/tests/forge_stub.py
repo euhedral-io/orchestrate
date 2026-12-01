@@ -50,6 +50,8 @@ The scenario (JSON) holds:
                     statuses_by_sha {"<sha>": [..]})
   after_label       {"<k>": world} applied right after the k-th request that adds a label to an issue
   world also takes  runs: [..] appended to the runs list
+  after_status_reads {"<k>": world} applied right after the k-th read of the head's statuses (a read = its page 1 request)
+  runs_ignore_head_filter  true: GET /actions/runs answers every run whatever head_sha asks for
   POST /issues/<n>/labels {labels:[id,..]} adds the labels of the repository list `labels` with these ids to the PR and
                     its issue; DELETE /issues/<n>/labels/<id> removes one; PATCH /pulls/<n> {title} sets the title.
   branches          {"<name>": {protected, commit_seq: [sha, ..]}}: with commit_seq the branch answers
@@ -70,7 +72,7 @@ S = json.load(open(scn_path))
 S.setdefault("cap", 50)
 S.setdefault("user", "agents")
 S.setdefault("merge_replies", [[200, ""]])
-state = {"ref_i": 0, "landing": None, "update_i": 0, "label_i": 0, "branch_reads": {}, "fail_n": {}, "merge_i": 0, "status_i": 0, "sr_i": 0, "pr_reads": {}, "next_pr": 100, "list_reads": 0}
+state = {"ref_i": 0, "landing": None, "update_i": 0, "label_i": 0, "branch_reads": {}, "fail_n": {}, "merge_i": 0, "status_i": 0, "sr_i": 0, "pr_reads": {}, "next_pr": 100, "list_reads": 0, "st_reads": 0}
 V = "/api/v1"
 
 
@@ -316,6 +318,11 @@ class H(BaseHTTPRequestHandler):
         if method == "GET" and r:
             ref = urllib.parse.unquote(r.group(1))
             pg = q.get("page", ["1"])[0]
+            if pg == "1":
+                state["st_reads"] += 1
+                for k, v in S.get("after_status_reads", {}).items():
+                    if int(k) == state["st_reads"] - 1:
+                        self.apply_world(v)
             if "status_reads" in S:
                 if pg == "1":
                     state["sr_i"] += 1
@@ -353,7 +360,7 @@ class H(BaseHTTPRequestHandler):
                 if at is not None and not x.get("stays_live") and state["list_reads"] - at > x.get("cancel_reads", 0):
                     x["status"] = "completed"; x["conclusion"] = "cancelled"
             runs = S.get("runs", [])
-            if "head_sha" in q:
+            if "head_sha" in q and not S.get("runs_ignore_head_filter"):
                 runs = [x for x in runs if x.get("head_sha") == q["head_sha"][0]]
             return self.send(200, {"total_count": len(runs), "workflow_runs": page(runs, q)})
         r = re.match(r"^/actions/runs/(\d+)$", rest)

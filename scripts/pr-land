@@ -50,6 +50,9 @@
 # run: the status baseline and the run filter keep them out of this run's reading, so a status of another run is ignored,
 # never read as red, and a context this land's run has not posted yet is waited for. If the label's removal starts its run
 # only after step 4 listed the runs, that run is taken for this land's and the land may abort red (never a false green).
+# Known limits: a second workflow that also runs on the label add makes the lowest new run possibly not the CI one (the land
+# then waits for contexts it never posts and ends at --timeout); and a status of another run posted after this run's own, for
+# a context the merge requires, ends the land red (the forge's merge reads the newest status per context, so it would refuse).
 #
 # Exit codes:
 #   0  landed ("merged <sha>" on stdout, from pr-merge)
@@ -238,10 +241,10 @@ wait_pull_ref() {
     sleep "$interval" 9>&-
   done
 }
-# read_runs: RUNS = the Actions runs of the head, as a JSON array (newest first)
+# read_runs: RUNS = the Actions runs of the head, as a JSON array (newest first); a run of another sha in the reply is dropped here
 read_runs() {
   api_ok GET "/repos/$repo/actions/runs?head_sha=$head&limit=50"
-  RUNS=$(jq -c 'if type == "object" and (.workflow_runs | type) == "array" then .workflow_runs else error("no workflow_runs") end' <<<"$API_BODY" 2>/dev/null) || abort "cannot read the runs of ${head:0:12}: the reply has no workflow_runs"
+  RUNS=$(jq -c 'if type == "object" and (.workflow_runs | type) == "array" then [.workflow_runs[] | select(.head_sha == $h)] else error("no workflow_runs") end' --arg h "$head" <<<"$API_BODY" 2>/dev/null) || abort "cannot read the runs of ${head:0:12}: the reply has no workflow_runs"
 }
 # a run is live unless its status is a final one (an unknown or missing status counts as live: fail closed)
 live_ids() { jq -r '.[] | select([.status] | inside(["completed","success","failure","cancelled","skipped"]) | not) | .id' <<<"$RUNS"; }
@@ -287,9 +290,13 @@ wait_own_run() {
 }
 # check_own_run: every context has a status newer than the baseline from this land's run, and the sentinels are success
 check_own_run() {
-  local c st s
+  local c st s newest
   get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
   for c in "${ctxs[@]}"; do
+    # the forge's merge reads the newest status of a required context whatever run posted it: a newer one from another run
+    # would refuse the merge, so the land ends here and says so
+    newest=$(jq -r --arg c "$c" '[.[] | select(.context == $c)] | sort_by(.id) | last | .target_url // ""' <<<"$STATUSES") || abort "cannot read the status of '$c'"
+    [[ $newest =~ /actions/runs/$own_run(/|$) ]] || abort "the newest status of '$c' on ${head:0:12} is not from run $own_run (${newest:-no target url}); the forge's merge reads the newest status, so another run's status after this run's would refuse it"
     st=$(jq -r --arg c "$c" --argjson n "$baseline" --arg re "$own_re" '[.[] | select(.context == $c and .id > $n and ((.target_url // "") | test($re)))] | sort_by(.id) | last | .status // "none"' <<<"$STATUSES") || abort "cannot read the status of '$c'"
     [ "$st" != none ] || abort "run $own_run has no status of '$c' on ${head:0:12}"
     for s in "${reqs[@]}"; do
