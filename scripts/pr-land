@@ -44,15 +44,16 @@
 # with one line "aborted: ..." and, for a context that is not green, "  <context>: <state> <target url>" (a run that was
 # canceled leaves failure or pending statuses: failure is red at once, pending ends at the timeout; both abort). There is
 # no retry of a red run. There is no merge path but pr-merge, with --sha H, so nothing merges unless every context is
-# success (or skipped) on the head that was tested, from one run of that head, and the sentinels are success.
+# success (or skipped) on the head that was tested, and the sentinels are success.
 # A conflict or a refusal before step 4 changes nothing. Statuses are read by numeric id and the newest per context counts.
 # A label event for another label (or a removal) posts skipped statuses and a failing land-guard of its own, from another
 # run: the status baseline and the run filter keep them out of this run's reading, so a status of another run is ignored,
 # never read as red, and a context this land's run has not posted yet is waited for. If the label's removal starts its run
 # only after step 4 listed the runs, that run is taken for this land's and the land may abort red (never a false green).
 # Known limits: a second workflow that also runs on the label add makes the lowest new run possibly not the CI one (the land
-# then waits for contexts it never posts and ends at --timeout); and a status of another run posted after this run's own, for
-# a context the merge requires, ends the land red (the forge's merge reads the newest status per context, so it would refuse).
+# then waits for contexts it never posts and ends at --timeout). A status of another run posted after this run's own is read
+# as the forge's merge reads it (the newest status per context, by id, whatever run posted it): success or skipped merges
+# (a sentinel must be success), pending is waited for within --timeout, failure or error ends the land red naming the run.
 #
 # Exit codes:
 #   0  landed ("merged <sha>" on stdout, from pr-merge)
@@ -288,20 +289,43 @@ wait_own_run() {
     sleep "$interval" 9>&-
   done
 }
-# check_own_run: every context has a status newer than the baseline from this land's run, and the sentinels are success
+# newest_state C: the status and target url of the newest status (highest id) of context C on the head, as "STATUS URL"
+# (the forge's required-status merge reads the newest status per context by id, whatever run posted it)
+newest_state() { jq -r --arg c "$1" '[.[] | select(.context == $c)] | sort_by(.id) | last | "\(.status // "none") \(.target_url // "")"' <<<"$STATUSES"; }
+# check_own_run: this land's run has a success or skipped status of every context (sentinels: success), and the newest status of
+# every context, from whatever run, is one the forge's merge accepts (success or skipped; sentinels: success). A newer pending
+# status of another run is waited for (at most --timeout seconds); a failure or error ends the land naming the run.
 check_own_run() {
-  local c st s newest
+  local c st s newest nst nurl start=$SECONDS
+  local -a pend
   get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
   for c in "${ctxs[@]}"; do
-    # the forge's merge reads the newest status of a required context whatever run posted it: a newer one from another run
-    # would refuse the merge, so the land ends here and says so
-    newest=$(jq -r --arg c "$c" '[.[] | select(.context == $c)] | sort_by(.id) | last | .target_url // ""' <<<"$STATUSES") || abort "cannot read the status of '$c'"
-    [[ $newest =~ /actions/runs/$own_run(/|$) ]] || abort "the newest status of '$c' on ${head:0:12} is not from run $own_run (${newest:-no target url}); the forge's merge reads the newest status, so another run's status after this run's would refuse it"
     st=$(jq -r --arg c "$c" --argjson n "$baseline" --arg re "$own_re" '[.[] | select(.context == $c and .id > $n and ((.target_url // "") | test($re)))] | sort_by(.id) | last | .status // "none"' <<<"$STATUSES") || abort "cannot read the status of '$c'"
     [ "$st" != none ] || abort "run $own_run has no status of '$c' on ${head:0:12}"
     for s in "${reqs[@]}"; do
       [ "$s" != "$c" ] || [ "$st" = success ] || { echo "$PROG:   $c: $st (required: success, so this was not a land run)" >&2; abort "the required context '$c' is not success on ${head:0:12}"; }
     done
+  done
+  while :; do
+    pend=()
+    for c in "${ctxs[@]}"; do
+      newest=$(newest_state "$c") || abort "cannot read the status of '$c'"
+      nst=${newest%% *} nurl=${newest#* }
+      [ "$nurl" != "$newest" ] || nurl=""
+      case $nst in
+        success) ;;
+        skipped)
+          for s in "${reqs[@]}"; do
+            [ "$s" != "$c" ] || abort "the newest status of the required context '$c' on ${head:0:12} is skipped (${nurl:-no target url}), not success"
+          done ;;
+        pending) pend+=("$c (${nurl:-no target url})") ;;
+        *) abort "the newest status of '$c' on ${head:0:12} is $nst (${nurl:-no target url}); the forge's merge would refuse it" ;;
+      esac
+    done
+    [ "${#pend[@]}" -gt 0 ] || return 0
+    [ $((SECONDS - start)) -lt "$timeout" ] || abort "a newer status is still pending after ${timeout}s: ${pend[*]}"
+    sleep "$interval" 9>&-
+    get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
   done
 }
 
