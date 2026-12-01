@@ -305,21 +305,32 @@ remaining_s() {
   printf '%s' "$left"
 }
 # abort_if_run_dead C URL: a pending status whose target URL names a run that is finished, canceled or gone will never
-# change, so the land ends red naming the context and the run. A live run, a URL without a run, and a run state that
-# cannot be read as "gone" or "final" are waited for (the deadline bounds them).
+# change, so the land ends red naming the context and the run, unless the statuses, read again once the run is seen over,
+# no longer show that pending status as C's newest (the run posted its last status after the first read): then it returns 1
+# with STATUSES re-read and the caller decides again. A live run, a URL without a run, and a run state that cannot be read
+# as "gone" or "final" are waited for (the deadline bounds them); those return 0.
 abort_if_run_dead() {
-  local rid st
+  local rid st again
   [[ $2 =~ /actions/runs/([0-9]+)(/|$) ]] || return 0
   rid=${BASH_REMATCH[1]}
   api_raw GET "/repos/$repo/actions/runs/$rid"
   if [ "$API_RC" = 0 ] && [ "$API_CODE" = 404 ]; then
+    st="gone"
+  else
+    [ -z "$(api_error_text)" ] || abort "cannot read run $rid named by the pending status of '$1' on ${head:0:12}: $(api_error_text)"
+    st=$(jq -r --argjson f "$final_run_states" 'if type == "object" and (.status | type) == "string" then (if [.status] | inside($f) then "final \(.status)" else "live" end) else "unknown" end' <<<"$API_BODY" 2>/dev/null) || st=unknown
+  fi
+  case $st in
+    gone|final*) ;;
+    *) return 0 ;;
+  esac
+  get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
+  again=$(newest_state "$1") || abort "cannot read the status of '$1'"
+  [ "$again" = "pending $2" ] || return 1
+  if [ "$st" = gone ]; then
     abort "the newest status of '$1' on ${head:0:12} is pending and its run $rid is gone ($2); it will never finish"
   fi
-  [ -z "$(api_error_text)" ] || abort "cannot read run $rid named by the pending status of '$1' on ${head:0:12}: $(api_error_text)"
-  st=$(jq -r --argjson f "$final_run_states" 'if type == "object" and (.status | type) == "string" then (if [.status] | inside($f) then "final \(.status)" else "live" end) else "unknown" end' <<<"$API_BODY" 2>/dev/null) || st=unknown
-  case $st in
-    final*) abort "the newest status of '$1' on ${head:0:12} is pending but its run $rid is over (${st#final }; $2); it will never finish" ;;
-  esac
+  abort "the newest status of '$1' on ${head:0:12} is pending but its run $rid is over (${st#final }; $2); it will never finish"
 }
 # newest_state C: the status and target url of the newest status (highest id) of context C on the head, as "STATUS URL"
 # (the forge's required-status merge reads the newest status per context by id, whatever run posted it)
@@ -329,7 +340,7 @@ newest_state() { jq -r --arg c "$1" '[.[] | select(.context == $c)] | sort_by(.i
 # status is waited for while its run is live, until the land's deadline; one whose run is over or gone, a failure and an error
 # end the land naming the run.
 check_own_run() {
-  local c st s newest nst nurl
+  local c st s newest nst nurl reread
   local -a pend
   get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
   for c in "${ctxs[@]}"; do
@@ -340,7 +351,7 @@ check_own_run() {
     done
   done
   while :; do
-    pend=()
+    pend=() reread=0
     for c in "${ctxs[@]}"; do
       newest=$(newest_state "$c") || abort "cannot read the status of '$c'"
       nst=${newest%% *} nurl=${newest#* }
@@ -351,10 +362,11 @@ check_own_run() {
           for s in "${reqs[@]}"; do
             [ "$s" != "$c" ] || abort "the newest status of the required context '$c' on ${head:0:12} is skipped (${nurl:-no target url}), not success"
           done ;;
-        pending) abort_if_run_dead "$c" "$nurl"; pend+=("$c (${nurl:-no target url})") ;;
+        pending) abort_if_run_dead "$c" "$nurl" || { reread=1; break; }; pend+=("$c (${nurl:-no target url})") ;;
         *) abort "the newest status of '$c' on ${head:0:12} is $nst (${nurl:-no target url}); the forge's merge would refuse it" ;;
       esac
     done
+    [ "$reread" = 0 ] || continue   # the statuses changed while the run was read: decide again from the fresh read
     [ "${#pend[@]}" -gt 0 ] || return 0
     [ "$(remaining_s)" -gt 0 ] || abort "a newer status never ended before the land's ${timeout}s deadline (counted from the label add), its run still live: ${pend[*]}"
     sleep "$interval" 9>&-

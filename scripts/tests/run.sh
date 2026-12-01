@@ -1814,6 +1814,13 @@ g_land() {
     fin
   done
 
+  case_ "pr-land: a run seen over whose success status was posted after the status read merges (the statuses are read again before the abort)"
+  lsc '.runs=[{id:1670,head_sha:$s2,status:"completed",conclusion:"success"}]
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"pending",target_url:"'$FR'"}]
+    | .after_status_reads={"3":{statuses_by_sha:{($s2):[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"pending",target_url:"'$FR'"},{id:4,context:$ctx,status:"success",target_url:"'$FR'"}]}}}'; start
+  LC; expect_rc 0; expect_in out "merged $MC"; expect_count "$MERGE7" 1
+  fin
+
   case_ "pr-land: a pending status of a run the forge no longer has ends the land at once naming the run"
   lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"pending",target_url:"'$FR'"}]'; start
   LC; expect_rc 1; expect_in err "its run 1670 is gone"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
