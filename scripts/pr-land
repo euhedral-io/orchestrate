@@ -232,7 +232,18 @@ report_reds() {
 
 # wait_pull_ref: Gitea moves refs/pull/N/head asynchronously after an update of the branch, and a run for the label takes its
 # commit from that ref while its statuses are posted on the PR's head: adding the label before the ref equals the head would test
-# the old head. Waits (at most --ref-timeout seconds) until it does; the abort names what never happened.
+# the old head. Waits (at most ref_limit seconds, see bound_waits) until it does; the abort names what never happened.
+# bound_waits: sets ref_limit (seconds) and max_polls (counted) for the next wait: --ref-timeout, and in a later attempt no more
+# than what is left of the land's deadline
+bound_waits() {
+  local left
+  ref_limit=$ref_timeout
+  if [ -n "$deadline_at" ]; then
+    left=$(remaining_s)
+    [ "$left" -ge "$ref_limit" ] || ref_limit=$left
+  fi
+  max_polls=$((ref_limit / interval))
+}
 wait_pull_ref() {
   local got e t0=$SECONDS
   while :; do
@@ -242,7 +253,7 @@ wait_pull_ref() {
     else got=$(jq -r --arg r "refs/pull/$pr/head" '(if type == "array" then . else [.] end) | map(select(type == "object" and .ref == $r)) | first | (.object.sha // "none")' <<<"$API_BODY" 2>/dev/null) || got="unreadable"
     fi
     [ "$got" != "$head" ] || return 0
-    [ $((SECONDS - t0)) -lt "$ref_timeout" ] || abort "refs/pull/$pr/head never became ${head:0:12} within ${ref_timeout}s (it is ${got:0:12}), so a run for the label would test another commit"
+    [ $((SECONDS - t0)) -lt "$ref_limit" ] || abort "refs/pull/$pr/head never became ${head:0:12} within ${ref_limit}s (it is ${got:0:12}), so a run for the label would test another commit"
     sleep "$interval" 9>&-
   done
 }
@@ -304,34 +315,26 @@ remaining_s() {
   [ "$left" -gt 0 ] || left=0
   printf '%s' "$left"
 }
-# abort_if_run_dead C URL: a pending status whose target URL names a run that is finished, canceled or gone will never
-# change, so the land ends red naming the context and the run, unless the statuses, read again once the run is seen over,
-# no longer show that pending status as C's newest (the run posted its last status after the first read): then it returns 1
-# with STATUSES re-read and the caller decides again. A live run, a URL without a run, and a run state that cannot be read
-# as "gone" or "final" are waited for (the deadline bounds them); those return 0.
-abort_if_run_dead() {
-  local rid st again
-  [[ $2 =~ /actions/runs/([0-9]+)(/|$) ]] || return 0
-  rid=${BASH_REMATCH[1]}
+# run_is_over C URL: 0 when URL names a run of this repository that is finished, canceled or gone (OVER then says how), else
+# 1: a live run, a URL without a run of this repository, and a run state that cannot be read as "gone" or "final" are waited for
+# (the deadline bounds them).
+run_is_over() {
+  local rid st
+  case $2 in */"$repo"/actions/runs/[0-9]*) ;; *) return 1 ;; esac
+  rid=${2##*/"$repo"/actions/runs/}
+  rid=${rid%%[!0-9]*}
   api_raw GET "/repos/$repo/actions/runs/$rid"
   if [ "$API_RC" = 0 ] && [ "$API_CODE" = 404 ]; then
-    st="gone"
-  else
-    [ -z "$(api_error_text)" ] || abort "cannot read run $rid named by the pending status of '$1' on ${head:0:12}: $(api_error_text)"
-    st=$(jq -r --argjson f "$final_run_states" 'if type == "object" and (.status | type) == "string" then (if [.status] | inside($f) then "final \(.status)" else "live" end) else "unknown" end' <<<"$API_BODY" 2>/dev/null) || st=unknown
+    OVER="its run $rid is gone ($2)"
+    return 0
   fi
-  case $st in
-    gone|final*) ;;
-    *) return 0 ;;
-  esac
-  get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
-  again=$(newest_state "$1") || abort "cannot read the status of '$1'"
-  [ "$again" = "pending $2" ] || return 1
-  if [ "$st" = gone ]; then
-    abort "the newest status of '$1' on ${head:0:12} is pending and its run $rid is gone ($2); it will never finish"
-  fi
-  abort "the newest status of '$1' on ${head:0:12} is pending but its run $rid is over (${st#final }; $2); it will never finish"
+  [ -z "$(api_error_text)" ] || abort "cannot read run $rid named by the pending status of '$1' on ${head:0:12}: $(api_error_text)"
+  st=$(jq -r --argjson f "$final_run_states" 'if type == "object" and (.status | type) == "string" and ([.status] | inside($f)) then .status else "" end' <<<"$API_BODY" 2>/dev/null) || st=""
+  [ -n "$st" ] || return 1
+  OVER="its run $rid is over ($st; $2)"
 }
+# newest_id C: the id of the newest status of context C on the head
+newest_id() { jq -r --arg c "$1" '[.[] | select(.context == $c)] | sort_by(.id) | last | .id // 0' <<<"$STATUSES"; }
 # newest_state C: the status and target url of the newest status (highest id) of context C on the head, as "STATUS URL"
 # (the forge's required-status merge reads the newest status per context by id, whatever run posted it)
 newest_state() { jq -r --arg c "$1" '[.[] | select(.context == $c)] | sort_by(.id) | last | "\(.status // "none") \(.target_url // "")"' <<<"$STATUSES"; }
@@ -340,8 +343,9 @@ newest_state() { jq -r --arg c "$1" '[.[] | select(.context == $c)] | sort_by(.i
 # status is waited for while its run is live, until the land's deadline; one whose run is over or gone, a failure and an error
 # end the land naming the run.
 check_own_run() {
-  local c st s newest nst nurl reread
+  local c st s newest nst nurl reread nid suspects
   local -a pend
+  local -A suspect=()
   get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
   for c in "${ctxs[@]}"; do
     st=$(jq -r --arg c "$c" --argjson n "$baseline" --arg re "$own_re" '[.[] | select(.context == $c and .id > $n and ((.target_url // "") | test($re)))] | sort_by(.id) | last | .status // "none"' <<<"$STATUSES") || abort "cannot read the status of '$c'"
@@ -351,7 +355,7 @@ check_own_run() {
     done
   done
   while :; do
-    pend=() reread=0
+    pend=() reread=0 suspects=0
     for c in "${ctxs[@]}"; do
       newest=$(newest_state "$c") || abort "cannot read the status of '$c'"
       nst=${newest%% *} nurl=${newest#* }
@@ -362,13 +366,23 @@ check_own_run() {
           for s in "${reqs[@]}"; do
             [ "$s" != "$c" ] || abort "the newest status of the required context '$c' on ${head:0:12} is skipped (${nurl:-no target url}), not success"
           done ;;
-        pending) abort_if_run_dead "$c" "$nurl" || { reread=1; break; }; pend+=("$c (${nurl:-no target url})") ;;
+        pending)
+          if run_is_over "$c" "$nurl"; then
+            # Gitea marks a run over before it posts its last statuses: read the statuses again, and end the land only when this
+            # same pending status is still the newest at the next poll too
+            nid=$(newest_id "$c")
+            get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
+            if [ "$(newest_id "$c")" != "$nid" ]; then reread=1; break; fi
+            [ "${suspect[$c]-}" != "$nid" ] || abort "the newest status of '$c' on ${head:0:12} is pending but $OVER; it will never finish"
+            suspect[$c]=$nid suspects=1
+          fi
+          pend+=("$c (${nurl:-no target url})") ;;
         *) abort "the newest status of '$c' on ${head:0:12} is $nst (${nurl:-no target url}); the forge's merge would refuse it" ;;
       esac
     done
     [ "$reread" = 0 ] || continue   # the statuses changed while the run was read: decide again from the fresh read
     [ "${#pend[@]}" -gt 0 ] || return 0
-    [ "$(remaining_s)" -gt 0 ] || abort "a newer status never ended before the land's ${timeout}s deadline (counted from the label add), its run still live: ${pend[*]}"
+    [ "$suspects" = 1 ] || [ "$(remaining_s)" -gt 0 ] || abort "a newer status never ended before the land's ${timeout}s deadline (counted from the label add), its run still live: ${pend[*]}"
     sleep "$interval" 9>&-
     get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
   done
@@ -377,13 +391,14 @@ check_own_run() {
 declare -a ctxargs=()
 for c in "${ctxs[@]}"; do ctxargs+=(--context "$c"); done
 baseline=0 run_baseline=0 own_run="" own_re="" deadline_at=""
-max_polls=$((ref_timeout / interval))
+ref_limit=$ref_timeout max_polls=0
 pass=0
 while :; do
   pass=$((pass + 1))
   [ "$pass" -le "$attempts" ] || abort "the base branch '$base' moved during each of the $attempts attempts"
   [ "$pass" = 1 ] || echo "$PROG: the base moved while CI ran; starting again (attempt $pass of $attempts)" >&2
 
+  [ "$pass" = 1 ] || [ "$(remaining_s)" -gt 0 ] || abort "the land's ${timeout}s deadline (counted from the first label add) ended before attempt $pass could start; nothing was changed in it"
   read_pr
   b0=$(base_sha)
   # nothing to merge in when the base's head is already in the PR's head (the update would answer HTTP 500 "is up to date")
@@ -405,18 +420,21 @@ while :; do
   fi
   read_pr
   orig_title_now=$title
+  bound_waits
   wait_pull_ref
 
   # a label left from an earlier run is removed first, and no other run may be live on the head (the removal's, an earlier
   # land's); the baselines come after that and before the add: only a run newer than run_baseline, and only statuses newer
   # than baseline, are this land's
   if has_label; then remove_label; fi
+  bound_waits
   stop_other_runs
   run_baseline=$(jq '[.[].id] | max // 0' <<<"$RUNS")
   get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
   baseline=$(jq '[.[].id] | max // 0' <<<"$STATUSES")
   add_label
   [ -n "$deadline_at" ] || deadline_at=$(($(now) + timeout))   # one deadline per land: a later attempt does not restart it
+  bound_waits
   wait_own_run
   own_re="/actions/runs/$own_run(/|\$)"
 

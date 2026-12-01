@@ -1810,7 +1810,7 @@ g_land() {
     lsc '.runs=[{id:1670,head_sha:$s2,status:"completed",conclusion:"'$st'"}]
       | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"pending",target_url:"'$FR'"}]'; start
     LC; expect_rc 1; expect_in err "'$CTX' on ${SHA2:0:12} is pending but its run 1670 is over"; expect_in err "runs/1670"
-    expect_count "$MERGE7" 0; expect_count "$LDEL" 1; expect_count '^GET /api/v1/repos/o/r/actions/runs/1670 ' 1
+    expect_count "$MERGE7" 0; expect_count "$LDEL" 1; expect_count '^GET /api/v1/repos/o/r/actions/runs/1670 ' 2
     fin
   done
 
@@ -1819,6 +1819,19 @@ g_land() {
     | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"pending",target_url:"'$FR'"}]
     | .after_status_reads={"3":{statuses_by_sha:{($s2):[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"pending",target_url:"'$FR'"},{id:4,context:$ctx,status:"success",target_url:"'$FR'"}]}}}'; start
   LC; expect_rc 0; expect_in out "merged $MC"; expect_count "$MERGE7" 1
+  fin
+
+  case_ "pr-land: a run seen over whose pending status is still the newest on the re-read, with success on the next poll, merges"
+  lsc '.runs=[{id:1670,head_sha:$s2,status:"completed",conclusion:"success"}]
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"pending",target_url:"'$FR'"}]
+    | .after_status_reads={"4":{statuses_by_sha:{($s2):[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"pending",target_url:"'$FR'"},{id:4,context:$ctx,status:"success",target_url:"'$FR'"}]}}}'; start
+  LC; expect_rc 0; expect_in out "merged $MC"; expect_count "$MERGE7" 1
+  fin
+
+  case_ "pr-land: a pending status naming a run of another repository is waited for, not read as a run of this one"
+  lsc '.runs=[{id:1670,head_sha:$s2,status:"completed",conclusion:"success"}]
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"pending",target_url:"http://ci.example/x/y/actions/runs/1670/jobs/1"}]'; start
+  LC --timeout 0; expect_rc 1; expect_in err "never ended before the land's 0s deadline"; expect_count '^GET /api/v1/repos/o/r/actions/runs/1670 ' 0
   fin
 
   case_ "pr-land: a pending status of a run the forge no longer has ends the land at once naming the run"
@@ -1830,7 +1843,7 @@ g_land() {
   # a fake date (the clock file) and a pr-wait wrapper that records the --timeout it is given and moves the clock on by 50 s
   mkdir -p "$W/dl/scripts" "$W/dl/bin"
   cp "$SCRIPTS"/* "$W/dl/scripts/" 2>/dev/null || true
-  printf '1000\n' >"$W/dl/clock"
+  printf '1000\n' >"$W/dl/clock"; printf '50\n' >"$W/dl/step"
   cat >"$W/dl/bin/date" <<SHIM
 #!/bin/bash -p
 cat "$W/dl/clock"
@@ -1839,7 +1852,7 @@ SHIM
 #!/bin/bash -p
 _a=("\$@")
 for ((_i = 0; _i < \${#_a[@]}; _i++)); do [ "\${_a[_i]}" != --timeout ] || printf '%s\\n' "\${_a[_i + 1]}" >>"$W/dl/waits"; done
-echo \$(( \$(cat "$W/dl/clock") + 50 )) >"$W/dl/clock"
+echo \$(( \$(cat "$W/dl/clock") + \$(cat "$W/dl/step") )) >"$W/dl/clock"
 exec "$SCRIPTS/pr-wait" "\$@"
 SHIM
   chmod +x "$W/dl/bin/date" "$W/dl/scripts/pr-wait"
@@ -1847,6 +1860,15 @@ SHIM
   RC=0; cenv PATH="$W/dl/bin:$W/bin:$PATH0" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$W/dl/scripts/pr-land" o/r 7 --base main --message-file "$W/msg" --interval 1 --require-success "$CTX" --context "$CTX" --timeout 100 >"$W/out" 2>"$W/err" || RC=$?
   expect_rc 0; expect_in err "starting again (attempt 2 of 3)"; expect_count "$UPD" 2
   [ "$(paste -sd, "$W/dl/waits")" = "100,50" ] && ok || bad "pr-wait was given --timeout $(paste -sd, "$W/dl/waits"), not 100 then 50"
+  fin
+
+  case_ "pr-land: a later attempt starts nothing once the land's deadline is used up: no update, no label add, no run"
+  rm -f "$W/dl/waits"; printf '1000\n' >"$W/dl/clock"; printf '100\n' >"$W/dl/step"
+  lsc ".branches.main.commit_seq=[\$b1,\$b2,\$b2]"; start
+  RC=0; cenv PATH="$W/dl/bin:$W/bin:$PATH0" FORGE_URL="http://127.0.0.1:$PORT" FORGE_ENV_FILE="$W/env" timeout 15 "$W/dl/scripts/pr-land" o/r 7 --base main --message-file "$W/msg" --interval 1 --require-success "$CTX" --context "$CTX" --timeout 100 >"$W/out" 2>"$W/err" || RC=$?
+  expect_rc 1; expect_in err "deadline (counted from the first label add) ended before attempt 2 could start"
+  expect_count "$UPD" 1; expect_count "$LADD" 1; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  [ "$(paste -sd, "$W/dl/waits")" = "100" ] && ok || bad "pr-wait ran again: --timeout $(paste -sd, "$W/dl/waits")"
   fin
 
   case_ "pr-land: another run's newer failure ends the land red naming the run and the context; label off, no merge"
