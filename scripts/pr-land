@@ -15,6 +15,8 @@
 # land run and is skipped in every other run. Its newest status newer than step 3's baseline must be "success"; a
 # "skipped" one aborts like a red, so a run in which every job was skipped (the label event not understood, or a
 # run for another label) can never merge with no CI. It is also waited for like any --context.
+# Only this land's own run counts: before the baseline no other Actions run is live on the head, and after the label add only
+# the statuses of the run that add started are read (a run of an earlier land, or one the label's removal started, is ignored).
 # Steps, in order (pr-wait's reading rules for the statuses, pr-merge's checks for the merge):
 #   1 read the PR (open, not merged, base BRANCH) and the base branch's head sha B;
 #   2 merge the base into the PR branch (POST .../pulls/N/update, style merge), unless the compare of the PR head with B
@@ -23,12 +25,16 @@
 #   3 read the new head sha H and wait (--ref-timeout, default 300 s) until refs/pull/N/head equals H: Gitea moves that ref
 #     later than the head, a run for the label takes its commit from the ref and posts its statuses on H, so adding the
 #     label earlier would test the old head and report on H;
-#   4 remove the label when the PR has it, read the newest status id that H has (the baseline: statuses of earlier runs
-#     and of other label events are not this run's), then add the label (the removal makes the add a new event);
-#   5 pr-wait on H with every context, --allow-skipped (a job that its `if:` turned off reports "skipped", which counts as
-#     success), --after-id (only statuses newer than the baseline count), --timeout (default 3600) and --interval (20);
-#   6 green: every context's newest status after the baseline must come from one run (the run number in its target url),
-#     the sentinels must be success, and that run's own head sha (the Actions runs of H) must be H; then, if the base
+#   4 remove the label when the PR has it; list the Actions runs of H (GET .../actions/runs?head_sha=H), cancel each one that
+#     is not finished (POST .../actions/runs/ID/cancel, once per run) and poll until none is live: at most --ref-timeout
+#     divided by --interval polls (counted, not timed), then the abort names the run still live; a run that cannot be
+#     canceled aborts. Then read the newest status id that H has (the baseline) and the newest run id on H (the run
+#     baseline), then add the label (the removal makes the add a new event);
+#   5 poll the runs of H until one is newer than the run baseline (same bound as step 4; the lowest such id is this land's
+#     run, started by the add), then pr-wait on H with every context, --allow-skipped (a job that its `if:` turned off
+#     reports "skipped", which counts as success), --after-id (only statuses newer than the baseline count), --run (only
+#     statuses of this land's run count), --timeout (default 3600) and --interval (20);
+#   6 green: every context has a status of this land's run after the baseline and the sentinels are success; then, if the base
 #     branch's head is not B any more, remove the label and start again from step 1 (at most --attempts passes in all,
 #     default 3; then abort); otherwise drop the draft mark (a title prefix WIP:, [WIP], Draft: or [Draft]) and run
 #     pr-merge --sha H with the same contexts and --allow-skipped. pr-merge's exit code and output are the result: 0 and
@@ -41,13 +47,17 @@
 # success (or skipped) on the head that was tested, from one run of that head, and the sentinels are success.
 # A conflict or a refusal before step 4 changes nothing. Statuses are read by numeric id and the newest per context counts.
 # A label event for another label (or a removal) posts skipped statuses and a failing land-guard of its own, from another
-# run: the baseline and the one-run check keep them out of this run's reading. The concurrency group of a repository's
-# workflow does not stop such a run from posting; it only stops it from canceling the land run.
+# run: the status baseline and the run filter keep them out of this run's reading, so a status of another run is ignored,
+# never read as red, and a context this land's run has not posted yet is waited for. If the label's removal starts its run
+# only after step 4 listed the runs, that run is taken for this land's and the land may abort red (never a false green).
+# Known limits: a second workflow that also runs on the label add makes the lowest new run possibly not the CI one (the land
+# then waits for contexts it never posts and ends at --timeout); and a status of another run posted after this run's own, for
+# a context the merge requires, ends the land red (the forge's merge reads the newest status per context, so it would refuse).
 #
 # Exit codes:
 #   0  landed ("merged <sha>" on stdout, from pr-merge)
-#   1  aborted: the PR was not merged by this call and is open (conflict, red, canceled, timeout, the base moved
-#      --attempts times, pr-merge refused, an HTTP or network error); the label is off again
+#   1  aborted: the PR was not merged by this call and is open (conflict, red, canceled, timeout, a run that cannot be
+#      canceled or never stops, the base moved --attempts times, pr-merge refused, an HTTP or network error); the label is off again
 #   2  usage error; a refused argument, token file or forge URL; jq, curl or flock missing; xtrace
 #   3  refused before anything changed: the PR is not open, is merged, has another base, or the label is unknown
 #   6  pr-merge sent a merge request and the outcome is open (its exit 6, 124 or 128+): read the PR before doing
@@ -208,7 +218,7 @@ report_reds() {
   get_statuses "$repo" "$head" || { echo "$PROG: cannot read the statuses of ${head:0:12} to name the failures: $STATUS_ERR" >&2; return 0; }
   local c
   for c in "${ctxs[@]}"; do
-    jq -r --arg c "$c" --argjson n "$baseline" '[.[] | select(.context == $c and .id > $n)] | sort_by(.id) | last
+    jq -r --arg c "$c" --argjson n "$baseline" --arg re "$own_re" '[.[] | select(.context == $c and .id > $n and ((.target_url // "") | test($re)))] | sort_by(.id) | last
       | if . == null then "  \($c): no status yet"
         elif (.status == "success" or .status == "skipped") then empty
         else "  \($c): \(.status) \(.target_url // "(no target url)")" end' <<<"$STATUSES" >&2 || true
@@ -231,32 +241,74 @@ wait_pull_ref() {
     sleep "$interval" 9>&-
   done
 }
-# check_one_run: every context's newest status newer than the baseline comes from one run (the run id in its target url, not run_number,
-# .../actions/runs/N/...), the sentinels are success, and that run's own head is the tested head. A label event of another
-# kind (or another run) can post statuses on the same head: only one run's statuses may be read together.
-run_re='/actions/runs/([0-9]+)(/|$)'
-check_one_run() {
-  local c row st url n="" m s r runs
+# read_runs: RUNS = the Actions runs of the head, as a JSON array (newest first); a run of another sha in the reply is dropped here
+read_runs() {
+  api_ok GET "/repos/$repo/actions/runs?head_sha=$head&limit=50"
+  RUNS=$(jq -c 'if type == "object" and (.workflow_runs | type) == "array" then [.workflow_runs[] | select(.head_sha == $h)] else error("no workflow_runs") end' --arg h "$head" <<<"$API_BODY" 2>/dev/null) || abort "cannot read the runs of ${head:0:12}: the reply has no workflow_runs"
+}
+# a run is live unless its status is a final one (an unknown or missing status counts as live: fail closed)
+live_ids() { jq -r '.[] | select([.status] | inside(["completed","success","failure","cancelled","skipped"]) | not) | .id' <<<"$RUNS"; }
+# stop_other_runs: cancels every live run of the head (once each) and polls until none is live, at most max_polls polls.
+# Leaves RUNS as the last list, in which no run is live.
+stop_other_runs() {
+  local polls=0 id e st
+  local -a live
+  local -A asked=()
+  while :; do
+    read_runs
+    mapfile -t live < <(live_ids)
+    [ "${#live[@]}" -gt 0 ] || return 0
+    for id in "${live[@]}"; do
+      [ -z "${asked[$id]-}" ] || continue
+      asked[$id]=1
+      api_raw POST "/repos/$repo/actions/runs/$id/cancel"
+      e=$(api_error_text)
+      [ -z "$e" ] && continue
+      read_runs   # the run may have ended on its own just before the cancel
+      jq -e --argjson i "$id" 'any(.[]; .id == $i and ([.status] | inside(["completed","success","failure","cancelled","skipped"]) | not))' <<<"$RUNS" >/dev/null || continue
+      abort "cannot cancel run $id on ${head:0:12}: $e"
+    done
+    id=${live[0]}
+    st=$(jq -r --argjson i "$id" 'first(.[] | select(.id == $i)) | .status // "unknown"' <<<"$RUNS")
+    [ "$polls" -lt "$max_polls" ] || abort "run $id on ${head:0:12} still $st after $polls polls (it was asked to cancel)"
+    polls=$((polls + 1))
+    sleep "$interval" 9>&-
+  done
+}
+# wait_own_run: sets own_run to the lowest run id of the head above run_baseline (the run the label add started), polling at
+# most max_polls times
+wait_own_run() {
+  local polls=0
+  while :; do
+    read_runs
+    own_run=$(jq -r --argjson b "$run_baseline" '[.[] | select(.id > $b) | .id] | min // empty' <<<"$RUNS")
+    [ -z "$own_run" ] || return 0
+    [ "$polls" -lt "$max_polls" ] || abort "no run started by the label add appeared on ${head:0:12} after $polls polls (the label event was not understood, or no workflow runs for it)"
+    polls=$((polls + 1))
+    sleep "$interval" 9>&-
+  done
+}
+# check_own_run: every context has a status newer than the baseline from this land's run, and the sentinels are success
+check_own_run() {
+  local c st s newest
   get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
   for c in "${ctxs[@]}"; do
-    row=$(jq -c --arg c "$c" --argjson n "$baseline" '[.[] | select(.context == $c and .id > $n)] | sort_by(.id) | last | {status: (.status // "none"), url: (.target_url // "")}' <<<"$STATUSES") || abort "cannot read the status of '$c'"
-    st=$(jq -r .status <<<"$row"); url=$(jq -r .url <<<"$row")
+    # the forge's merge reads the newest status of a required context whatever run posted it: a newer one from another run
+    # would refuse the merge, so the land ends here and says so
+    newest=$(jq -r --arg c "$c" '[.[] | select(.context == $c)] | sort_by(.id) | last | .target_url // ""' <<<"$STATUSES") || abort "cannot read the status of '$c'"
+    [[ $newest =~ /actions/runs/$own_run(/|$) ]] || abort "the newest status of '$c' on ${head:0:12} is not from run $own_run (${newest:-no target url}); the forge's merge reads the newest status, so another run's status after this run's would refuse it"
+    st=$(jq -r --arg c "$c" --argjson n "$baseline" --arg re "$own_re" '[.[] | select(.context == $c and .id > $n and ((.target_url // "") | test($re)))] | sort_by(.id) | last | .status // "none"' <<<"$STATUSES") || abort "cannot read the status of '$c'"
+    [ "$st" != none ] || abort "run $own_run has no status of '$c' on ${head:0:12}"
     for s in "${reqs[@]}"; do
       [ "$s" != "$c" ] || [ "$st" = success ] || { echo "$PROG:   $c: $st (required: success, so this was not a land run)" >&2; abort "the required context '$c' is not success on ${head:0:12}"; }
     done
-    [[ $url =~ $run_re ]] || abort "the status of '$c' on ${head:0:12} has no run in its target url, so it cannot be tied to one run"
-    m=${BASH_REMATCH[1]}
-    if [ -z "$n" ]; then n=$m; elif [ "$n" != "$m" ]; then abort "the statuses of ${head:0:12} come from more than one run (run $n and run $m for '$c')"; fi
   done
-  api_ok GET "/repos/$repo/actions/runs?head_sha=$head&limit=50"
-  runs=$(jq -c --arg n "$n" --arg h "$head" '[(.workflow_runs // [])[] | select((.id | tostring) == $n)]' <<<"$API_BODY") || abort "cannot read the runs of ${head:0:12}"
-  [ "$(jq length <<<"$runs")" -ge 1 ] || abort "run $n is not a run of ${head:0:12}"
-  jq -e --arg h "$head" 'all(.[]; .head_sha == $h)' <<<"$runs" >/dev/null || { r=$(jq -r 'first | .head_sha' <<<"$runs"); abort "run $n tested ${r:0:12}, not ${head:0:12}"; }
 }
 
 declare -a ctxargs=()
 for c in "${ctxs[@]}"; do ctxargs+=(--context "$c"); done
-baseline=0
+baseline=0 run_baseline=0 own_run="" own_re=""
+max_polls=$((ref_timeout / interval))
 pass=0
 while :; do
   pass=$((pass + 1))
@@ -286,15 +338,20 @@ while :; do
   orig_title_now=$title
   wait_pull_ref
 
-  # a label left from an earlier run is removed first; the baseline comes after the removal and before the add: only
-  # statuses newer than it are this run's
+  # a label left from an earlier run is removed first, and no other run may be live on the head (the removal's, an earlier
+  # land's); the baselines come after that and before the add: only a run newer than run_baseline, and only statuses newer
+  # than baseline, are this land's
   if has_label; then remove_label; fi
+  stop_other_runs
+  run_baseline=$(jq '[.[].id] | max // 0' <<<"$RUNS")
   get_statuses "$repo" "$head" || abort "cannot read the statuses of ${head:0:12}: $STATUS_ERR"
   baseline=$(jq '[.[].id] | max // 0' <<<"$STATUSES")
   add_label
+  wait_own_run
+  own_re="/actions/runs/$own_run(/|\$)"
 
   wrc=0
-  "$_dir/pr-wait" "$repo" "$pr" --sha "$head" "${ctxargs[@]}" --allow-skipped --after-id "$baseline" \
+  "$_dir/pr-wait" "$repo" "$pr" --sha "$head" "${ctxargs[@]}" --allow-skipped --after-id "$baseline" --run "$own_run" \
     --timeout "$timeout" --interval "$interval" 9>&- || wrc=$?
   case $wrc in
     0) ;;
@@ -304,9 +361,8 @@ while :; do
     *) abort "waiting for CI on ${head:0:12} failed (pr-wait exit $wrc)" ;;
   esac
 
-  # fail closed: the sentinel(s) must be success, not skipped, and every context's newest status must come from one run
-  # whose head is the tested head
-  check_one_run
+  # fail closed: the sentinel(s) must be success, not skipped, in this land's run
+  check_own_run
 
   b2=$(base_sha)
   if [ "$b2" != "$b0" ]; then remove_label; continue; fi
