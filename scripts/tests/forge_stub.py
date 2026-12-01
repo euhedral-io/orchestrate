@@ -25,7 +25,11 @@ The scenario (JSON) holds:
                     []; total omitted: the number of distinct ids; null: no header; totals: [t1, t2, ..] the
                     header of page k is totals[k-1] (the last repeats; null: no header), replacing total. For a
                     duplicated row, a skipped row, a row written during the read or rows in another order.
-  runs              [{id,head_sha,..}]  jobs {"<run>": [{id,name,conclusion}]}  logs {"<job>": "text"}
+  runs              [{id,head_sha,status,..}]  GET /actions/runs?head_sha= lists them (newest first as given). A run with status
+                    other than completed is live. POST /actions/runs/<id>/cancel answers 200 and, unless the run has
+                    stays_live: true, ends it after cancel_reads further list reads (default 0: at the cancel): status completed,
+                    conclusion cancelled. Cancel of a completed run answers 400 (a run already over).
+  runs              jobs {"<run>": [{id,name,conclusion}]}  logs {"<job>": "text"}
   after_merge       {"<k>": {prs: {"<n>": {field: value, ..}}, issue_labels: {..}, statuses: [..], branches: {..}}} applied right
                     after the k-th merge request has been answered (1-based): the world changes between retries
   merge_replies     [[code, message(, "raw")], ..] consumed in order, the last repeats (default [[200, ""]]);
@@ -45,6 +49,7 @@ The scenario (JSON) holds:
   after_update      {"<k>": world} applied right after the k-th update request (same keys as after_merge, and
                     statuses_by_sha {"<sha>": [..]})
   after_label       {"<k>": world} applied right after the k-th request that adds a label to an issue
+  world also takes  runs: [..] appended to the runs list
   POST /issues/<n>/labels {labels:[id,..]} adds the labels of the repository list `labels` with these ids to the PR and
                     its issue; DELETE /issues/<n>/labels/<id> removes one; PATCH /pulls/<n> {title} sets the title.
   branches          {"<name>": {protected, commit_seq: [sha, ..]}}: with commit_seq the branch answers
@@ -65,7 +70,7 @@ S = json.load(open(scn_path))
 S.setdefault("cap", 50)
 S.setdefault("user", "agents")
 S.setdefault("merge_replies", [[200, ""]])
-state = {"ref_i": 0, "landing": None, "update_i": 0, "label_i": 0, "branch_reads": {}, "fail_n": {}, "merge_i": 0, "status_i": 0, "sr_i": 0, "pr_reads": {}, "next_pr": 100}
+state = {"ref_i": 0, "landing": None, "update_i": 0, "label_i": 0, "branch_reads": {}, "fail_n": {}, "merge_i": 0, "status_i": 0, "sr_i": 0, "pr_reads": {}, "next_pr": 100, "list_reads": 0}
 V = "/api/v1"
 
 
@@ -147,6 +152,7 @@ class H(BaseHTTPRequestHandler):
         if "statuses" in v:
             S["statuses"] = v["statuses"]
         S.setdefault("statuses_by_sha", {}).update(v.get("statuses_by_sha", {})) if "statuses_by_sha" in v else None
+        S.setdefault("runs", []).extend(v.get("runs", []))
         for b, upd in v.get("branches", {}).items():
             S.setdefault("branches", {}).setdefault(b, {}).update(upd)
 
@@ -341,6 +347,11 @@ class H(BaseHTTPRequestHandler):
             total = S.get("status_total", len(full))
             return self.send(200, page(full, q), headers=({} if total is None else {"X-Total-Count": total}))
         if method == "GET" and rest == "/actions/runs":
+            state["list_reads"] += 1
+            for x in S.get("runs", []):
+                at = x.get("_cancel_at")
+                if at is not None and not x.get("stays_live") and state["list_reads"] - at > x.get("cancel_reads", 0):
+                    x["status"] = "completed"; x["conclusion"] = "cancelled"
             runs = S.get("runs", [])
             if "head_sha" in q:
                 runs = [x for x in runs if x.get("head_sha") == q["head_sha"][0]]
@@ -349,6 +360,17 @@ class H(BaseHTTPRequestHandler):
         if method == "GET" and r:
             for x in S.get("runs", []):
                 if str(x["id"]) == r.group(1):
+                    return self.send(200, x)
+            return self.send(404, {"message": "run not found"})
+        r = re.match(r"^/actions/runs/(\d+)/cancel$", rest)
+        if method == "POST" and r:
+            for x in S.get("runs", []):
+                if str(x["id"]) == r.group(1):
+                    if x.get("status") == "completed":
+                        return self.send(400, {"message": "run is already finished"})
+                    x["_cancel_at"] = state["list_reads"]
+                    if x.get("cancel_reads", 0) == 0 and not x.get("stays_live"):
+                        x["status"] = "completed"; x["conclusion"] = "cancelled"
                     return self.send(200, x)
             return self.send(404, {"message": "run not found"})
         r = re.match(r"^/actions/runs/(\d+)/jobs$", rest)
