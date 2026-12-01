@@ -1783,10 +1783,37 @@ g_land() {
   expect_count '^POST .*/actions/runs/[0-9]+/cancel' 0
   fin
 
-  case_ "pr-land: another run's status newer than this run's success (the forge's merge would read it) ends the land red, naming the context; label off, no merge"
+  FR='http://ci.example/o/r/actions/runs/1670/jobs/1'
+  case_ "pr-land: another run's success newer than this run's success: the forge's merge accepts it, so the land merges"
+  lsc '.runs=[{id:1670,head_sha:$s2,status:"completed"}]
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"success",target_url:"'$FR'"}]'; start
+  LC; expect_rc 0; expect_in out "merged $MC"; expect_count "$MERGE7" 1; expect_count "$LDEL" 0
+  fin
+
+  case_ "pr-land: another run's newer pending status is waited for; when it ends success the land merges"
+  lsc '.runs=[{id:1670,head_sha:$s2,status:"in_progress"}]
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"pending",target_url:"'$FR'"}]
+    | .after_status_reads={"3":{statuses_by_sha:{($s2):[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"pending",target_url:"'$FR'"},{id:4,context:$ctx,status:"success",target_url:"'$FR'"}]}}}'; start
+  LC; expect_rc 0; expect_in out "merged $MC"; expect_count "$MERGE7" 1
+  fin
+
+  case_ "pr-land: another run's newer pending status that never ends aborts at the timeout naming it: label off, no merge"
+  lsc '.runs=[{id:1670,head_sha:$s2,status:"in_progress"}]
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"pending",target_url:"'$FR'"}]'; start
+  LC --timeout 0; expect_rc 1; expect_in err "still pending"; expect_in err "runs/1670"; expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  fin
+
+  case_ "pr-land: another run's newer failure ends the land red naming the run and the context; label off, no merge"
   lsc '.runs=[{id:1670,head_sha:$s2,status:"completed",conclusion:"failure"}]
-    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"failure",target_url:"http://ci.example/o/r/actions/runs/1670/jobs/1"}]'; start
-  LC; expect_rc 1; expect_in err "the newest status of '$CTX'"; expect_in err "from run 1677"
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"failure",target_url:"'$FR'"}]'; start
+  LC; expect_rc 1; expect_in err "the newest status of '$CTX'"; expect_in err "is failure"; expect_in err "runs/1670"
+  expect_count "$MERGE7" 0; expect_count "$LDEL" 1
+  fin
+
+  case_ "pr-land: another run's newer skipped status on a sentinel context ends the land red; label off, no merge"
+  lsc '.runs=[{id:1670,head_sha:$s2,status:"completed"}]
+    | .after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"success"},{id:3,context:$ctx,status:"skipped",target_url:"'$FR'"}]'; start
+  LC; expect_rc 1; expect_in err "required context '$CTX'"; expect_in err "is skipped"
   expect_count "$MERGE7" 0; expect_count "$LDEL" 1
   fin
 
