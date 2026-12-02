@@ -228,6 +228,27 @@ report_reds() {
         elif (.status == "success" or .status == "skipped") then empty
         else "  \($c): \(.status) \(.target_url // "(no target url)")" end' <<<"$STATUSES" >&2 || true
   done
+  report_job_errors || true
+}
+# report_job_errors: for this land's run, the "::error::" lines of the log of each job that did not succeed, under the job's name
+# (a failing check prints one before it cancels the run, and a cancelled run shows every job as cancelled). Report only: it
+# changes nothing and never fails; a job list or log that cannot be read is named in one line and the others go on.
+report_job_errors() {
+  [ -n "$own_run" ] || return 0
+  api_raw GET "/repos/$repo/actions/runs/$own_run/jobs?limit=50"
+  if [[ $API_CODE != 2* ]]; then echo "$PROG: cannot list the jobs of run $own_run to name the failed checks: ${API_CODE:-no answer}" >&2; return 0; fi
+  local jobs id name n=0 errs
+  jobs=$(jq -r '.jobs // [] | .[] | select((.conclusion // "") != "success" and (.conclusion // "") != "skipped") | "\(.id)\t\(.name // "")"' <<<"$API_BODY" 2>/dev/null) || { echo "$PROG: the job list of run $own_run is not readable" >&2; return 0; }
+  while IFS=$'\t' read -r id name; do
+    [[ $id =~ ^[0-9]+$ ]] || continue
+    n=$((n + 1)); [ "$n" -le 40 ] || break
+    name=$(printf '%s' "$name" | tr -d '\000-\037' | head -c 120)
+    api_raw GET "/repos/$repo/actions/jobs/$id/logs"
+    if [[ $API_CODE != 2* ]]; then echo "  job '$name': log not read (${API_CODE:-no answer})" >&2; continue; fi
+    errs=$(printf '%s\n' "$API_BODY" | tr -d '\r' | grep -a -F '::error::' | head -n 5 | cut -c1-300 | tr -d '\000-\010\013-\037') || true
+    [ -z "$errs" ] || printf "  job '%s':\n%s\n" "$name" "$(sed 's/^/    /' <<<"$errs")" >&2
+  done <<<"$jobs"
+  return 0
 }
 
 # wait_pull_ref: Gitea moves refs/pull/N/head asynchronously after an update of the branch, and a run for the label takes its

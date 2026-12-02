@@ -1690,6 +1690,21 @@ g_land() {
   expect_count "$LDEL" 1; expect_count "$MERGE7" 0
   fin
 
+  case_ "pr-land: a red land names the failing check from the job logs when every job reads cancelled; a log that cannot be read is one line; the merge decision is unchanged"
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"failure",target_url:"http://ci.example/o/r/actions/runs/1677/jobs/1"}]
+    | .jobs={"1677":[{id:11,name:"chart",conclusion:"cancelled"},{id:12,name:"guards",conclusion:"cancelled"},{id:13,name:"lint",conclusion:"cancelled"},{id:14,name:"fine",conclusion:"success"}]}
+    | .logs={"11":"step\n::error::forge-ci: the check scripts/test-chart.sh failed (1); the rest of the run is cancelled\n","12":"no error here\n"}'; start
+  LC; expect_rc 1; expect_in err "aborted: CI is not green"; expect_in err "job 'chart':"
+  expect_in err "::error::forge-ci: the check scripts/test-chart.sh failed (1)"; expect_in err "job 'lint': log not read (404)"
+  expect_not_in err "job 'guards'"; expect_not_in err "job 'fine'"
+  expect_count "$LDEL" 1; expect_count "$MERGE7" 0
+  fin
+
+  case_ "pr-land: a green land asks for no job log"
+  lsc '.jobs={"1677":[{id:11,name:"chart",conclusion:"success"}]}'; start
+  LC; expect_rc 0; expect_count '/actions/runs/1677/jobs' 0; expect_count '/actions/jobs/' 0
+  fin
+
   case_ "pr-land: a run that never posts a status (canceled before its jobs started) ends at the timeout: label removed, no merge"
   lsc '.after_label={"1":{}}'; start
   LC --timeout 0; expect_rc 1; expect_in err "did not finish"; expect_in err "$CTX: no status yet"
