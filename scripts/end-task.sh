@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # end-task.sh <task>: remove a finished task's worktree, scratch dir and every build target it left. Refuses a dirty worktree.
+# Every run also sweeps what earlier tasks left (see "Stale sweep" below). end-task.sh --sweep runs only the sweep.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"; orch_load
-task=${1:?task name}; wt=$ORCH_WORKTREES/$task
+task=${1:?task name, or --sweep}; [ "$task" = --sweep ] && task=""
+wt=$ORCH_WORKTREES/${task:-.orch-no-task}
 gone() { printf '%s  %s\n' "$(du -sh "$1" | cut -f1)" "$1"; chmod -R u+w "$1" 2>/dev/null || true; rm -rf "$1"; }
 # Bazel (forge build/CONTRACTS.md, C9): each workspace has its own server and output base under the machine rc's
 # output user root (<root>/<md5 of the workspace's real path>), which names the workspace in DO_NOT_BUILD_HERE.
@@ -17,6 +19,44 @@ if [ -e "$wt" ]; then
   fi
   git -C "$ORCH_REPO" worktree remove "$wt" && echo "removed worktree $wt"
 fi
+# Stale sweep: what tasks ended by hand (or never ended) leave behind. "Stale" means nothing in it was written in the
+# last ORCH_STALE_HOURS (default 24). Merged and pushed work is judged against the remote, since the local
+# integration branch is not kept current: ORCH_REMOTE (default the remote of the integration branch's upstream).
+stale_h=${ORCH_STALE_HOURS:-24}
+remote=${ORCH_REMOTE:-$(git -C "$ORCH_REPO" rev-parse --abbrev-ref "$ORCH_INTEGRATION_BRANCH@{u}" 2>/dev/null | cut -d/ -f1)}
+git -C "$ORCH_REPO" fetch --quiet --prune "${remote:-origin}" 2>/dev/null || echo "sweep: fetch of ${remote:-origin} failed; judging against the last fetch" >&2
+stale() { [ -z "$(find "$1" -mindepth 1 -newermt "-$stale_h hours" -print -quit 2>/dev/null)" ]; }
+on_remote() { [ -n "$(git -C "$ORCH_REPO" for-each-ref --contains "$1" --format=x refs/remotes/ 2>/dev/null | head -1)" ]; }
+clean() { [ -z "$(git -C "$1" status --porcelain --untracked-files=no 2>/dev/null)" ]; }
+git -C "$ORCH_REPO" worktree list --porcelain | awk '/^worktree /{w=substr($0,10)} /^HEAD /{h=$2} /^branch /{b=substr($0,8)} /^detached/{b=""} /^$/{print w"\t"h"\t"b; w=h=b=""}' |
+while IFS=$'\t' read -r w h b; do
+  [ -n "$w" ] && [ -d "$w" ] || continue
+  [ "$w" = "$ORCH_REPO" ] || [ "$w" = "$ORCH_INTEGRATION_WORKTREE" ] && continue
+  case $w in "$ORCH_WORKTREES"/* | "$ORCH_WORK"/* | "${ORCH_SCRATCH:-$ORCH_WORK}"/*) ;; *) continue ;; esac
+  stale "$w" || continue
+  clean "$w" || { echo "kept worktree $w: uncommitted changes"; continue; }
+  # A task worktree goes once its commits are on the remote; a detached one (a review's or a gate's checkout) holds no work.
+  if [ -n "$b" ] && ! on_remote "$h"; then echo "kept worktree $w: ${b#refs/heads/} has commits on no remote"; continue; fi
+  git -C "$ORCH_REPO" worktree remove --force "$w" && echo "removed stale worktree $w"
+  if [ -n "$b" ] && git -C "$ORCH_REPO" rev-parse -q --verify "$b" >/dev/null && on_remote "$b"; then
+    git -C "$ORCH_REPO" branch -D "${b#refs/heads/}" >/dev/null && echo "deleted branch ${b#refs/heads/} (on the remote)"
+  fi
+done
+# Task branches left with no worktree whose commits are on the remote.
+git -C "$ORCH_REPO" for-each-ref --format='%(refname:short)' "refs/heads/$ORCH_BRANCH_PREFIX" | while read -r b; do
+  [ -n "$b" ] && [ "$b" != "$ORCH_BRANCH_PREFIX$task" ] || continue
+  git -C "$ORCH_REPO" worktree list --porcelain | grep -qx "branch refs/heads/$b" && continue
+  on_remote "refs/heads/$b" && git -C "$ORCH_REPO" branch -D "$b" >/dev/null && echo "deleted branch $b (on the remote, no worktree)"
+done
+# Task scratch: every directory in ORCH_WORK other than the coord dir and the targets is one task's (or its
+# review's) scratch. It goes once stale, unless its name belongs to a live task or it holds a .orch-keep file.
+for s in "$ORCH_WORK"/*/; do
+  s=${s%/}; n=$(basename "$s"); b=${n#review-}; b=${b%-review}
+  [ "$s" = "$ORCH_COORD" ] || [ "$s" = "$ORCH_TARGETS" ] && continue
+  [ -d "$ORCH_WORKTREES/$n" ] || [ -d "$ORCH_WORKTREES/$b" ] || [ -e "$s/.orch-keep" ] && continue
+  [ -n "$(git -C "$ORCH_REPO" worktree list --porcelain | sed -n "s|^worktree \($s/.*\)|\1|p" | head -1)" ] && { echo "kept $s: holds a worktree"; continue; }
+  stale "$s" && gone "$s"
+done
 if [ -n "$bazel_base" ] && [ -d "$bazel_base" ]; then gone "$bazel_base"; fi
 # Output bases of any workspace that no longer exists (worktrees removed by hand, review worktrees in scratch).
 if [ -n "$bazel_root" ] && [ -d "$bazel_root" ]; then
@@ -27,18 +67,18 @@ if [ -n "$bazel_root" ] && [ -d "$bazel_root" ]; then
     gone "$b"
   done
 fi
-[ -e "$ORCH_WORK/$task" ] && gone "$ORCH_WORK/$task"
+[ -n "$task" ] && [ -e "$ORCH_WORK/$task" ] && gone "$ORCH_WORK/$task"
 # Build targets: the task's own and every <task>-* beside it (revert copies, base builds), unless the name
 # belongs to another live task (its worktree is still there, e.g. ending "attn" keeps "attn-next-main").
 live() { local w n; for w in "$ORCH_WORKTREES"/*; do n=$(basename "$w"); [ -d "$w" ] && [ "$n" != "$task" ] && { [ "$1" = "$n" ] || [[ $1 == "$n"-* ]]; } && return 0; done; return 1; }
-for d in "$ORCH_TARGETS/$task" "$ORCH_TARGETS/$task"-*; do
+[ -n "$task" ] && for d in "$ORCH_TARGETS/$task" "$ORCH_TARGETS/$task"-*; do
   [ -e "$d" ] || continue
   if [ "$d" != "$ORCH_TARGETS/$task" ] && live "$(basename "$d")"; then echo "kept $d: another live task's"; continue; fi
   gone "$d"
 done
 # Cargo targets left inside the task's and its review's scratch on the work drive (ORCH_SCRATCH): every
 # directory holding a CACHEDIR.TAG goes; logs and notes stay.
-if [ -n "${ORCH_SCRATCH:-}" ]; then
+if [ -n "${ORCH_SCRATCH:-}" ] && [ -n "$task" ]; then
   for s in "$ORCH_SCRATCH/$task" "$ORCH_SCRATCH/$task-review" "$ORCH_SCRATCH/review-$task"; do
     [ -d "$s" ] || continue
     { find "$s" -name CACHEDIR.TAG -printf '%h\n' 2>/dev/null || true; } | sort -u | while read -r t; do [ -e "$t" ] && gone "$t"; done
@@ -71,9 +111,10 @@ fi
 git -C "$ORCH_REPO" worktree prune
 # The task branch goes too once it is merged into the integration branch (git branch -d refuses otherwise).
 branch=$ORCH_BRANCH_PREFIX$task
-if git -C "$ORCH_REPO" rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
-  if git -C "$ORCH_REPO" merge-base --is-ancestor "$branch" "$ORCH_INTEGRATION_BRANCH"; then
-    git -C "$ORCH_REPO" branch -d "$branch" >/dev/null && echo "deleted merged branch $branch"
+if [ -n "$task" ] && git -C "$ORCH_REPO" rev-parse -q --verify "refs/heads/$branch" >/dev/null; then
+  if git -C "$ORCH_REPO" merge-base --is-ancestor "$branch" "$ORCH_INTEGRATION_BRANCH" ||
+    { [ -n "$remote" ] && git -C "$ORCH_REPO" merge-base --is-ancestor "$branch" "$remote/$ORCH_INTEGRATION_BRANCH" 2>/dev/null; }; then
+    git -C "$ORCH_REPO" branch -D "$branch" >/dev/null && echo "deleted merged branch $branch"
   else
     echo "kept branch $branch: not merged into $ORCH_INTEGRATION_BRANCH"
   fi
