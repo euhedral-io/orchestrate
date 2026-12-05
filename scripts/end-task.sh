@@ -23,7 +23,8 @@ fi
 # last ORCH_STALE_HOURS (default 24). Merged and pushed work is judged against the remote, since the local
 # integration branch is not kept current: ORCH_REMOTE (default the remote of the integration branch's upstream).
 stale_h=${ORCH_STALE_HOURS:-24}
-remote=${ORCH_REMOTE:-$(git -C "$ORCH_REPO" rev-parse --abbrev-ref "$ORCH_INTEGRATION_BRANCH@{u}" 2>/dev/null | cut -d/ -f1)}
+remote=${ORCH_REMOTE:-$( { git -C "$ORCH_REPO" rev-parse --abbrev-ref "$ORCH_INTEGRATION_BRANCH@{u}" 2>/dev/null || true; } | cut -d/ -f1)}
+[ -n "$remote" ] || echo "sweep: no ORCH_REMOTE and no upstream for $ORCH_INTEGRATION_BRANCH; trying origin" >&2
 git -C "$ORCH_REPO" fetch --quiet --prune "${remote:-origin}" 2>/dev/null || echo "sweep: fetch of ${remote:-origin} failed; judging against the last fetch" >&2
 stale() { [ -z "$(find "$1" -mindepth 1 -newermt "-$stale_h hours" -print -quit 2>/dev/null)" ]; }
 on_remote() { [ -n "$(git -C "$ORCH_REPO" for-each-ref --contains "$1" --format=x refs/remotes/ 2>/dev/null | head -1)" ]; }
@@ -37,7 +38,7 @@ while IFS=$'\t' read -r w h b; do
   clean "$w" || { echo "kept worktree $w: uncommitted changes"; continue; }
   # A task worktree goes once its commits are on the remote; a detached one (a review's or a gate's checkout) holds no work.
   if [ -n "$b" ] && ! on_remote "$h"; then echo "kept worktree $w: ${b#refs/heads/} has commits on no remote"; continue; fi
-  git -C "$ORCH_REPO" worktree remove --force "$w" && echo "removed stale worktree $w"
+  git -C "$ORCH_REPO" worktree remove "$w" 2>/dev/null && echo "removed stale worktree $w" || { echo "kept worktree $w: untracked files"; continue; }
   if [ -n "$b" ] && git -C "$ORCH_REPO" rev-parse -q --verify "$b" >/dev/null && on_remote "$b"; then
     git -C "$ORCH_REPO" branch -D "${b#refs/heads/}" >/dev/null && echo "deleted branch ${b#refs/heads/} (on the remote)"
   fi
@@ -48,12 +49,13 @@ git -C "$ORCH_REPO" for-each-ref --format='%(refname:short)' "refs/heads/$ORCH_B
   git -C "$ORCH_REPO" worktree list --porcelain | grep -qx "branch refs/heads/$b" && continue
   on_remote "refs/heads/$b" && git -C "$ORCH_REPO" branch -D "$b" >/dev/null && echo "deleted branch $b (on the remote, no worktree)"
 done
-# Task scratch: every directory in ORCH_WORK other than the coord dir and the targets is one task's (or its
-# review's) scratch. It goes once stale, unless its name belongs to a live task or it holds a .orch-keep file.
+# Task scratch: only directories the scripts made for a task (new-task.sh and new-brief.sh write .orch-scratch into
+# them) are ever removed whole, once stale and their task has no worktree. Nothing is removed by elimination: a
+# directory without the marker (shared data, caches, anything a person or another tool put there) is never touched.
 for s in "$ORCH_WORK"/*/; do
   s=${s%/}; n=$(basename "$s"); b=${n#review-}; b=${b%-review}
-  [ "$s" = "$ORCH_COORD" ] || [ "$s" = "$ORCH_TARGETS" ] && continue
-  [ -d "$ORCH_WORKTREES/$n" ] || [ -d "$ORCH_WORKTREES/$b" ] || [ -e "$s/.orch-keep" ] && continue
+  [ -e "$s/.orch-scratch" ] || continue
+  [ -e "$s/.orch-keep" ] || [ -d "$ORCH_WORKTREES/$n" ] || [ -d "$ORCH_WORKTREES/$b" ] && continue
   [ -n "$(git -C "$ORCH_REPO" worktree list --porcelain | sed -n "s|^worktree \($s/.*\)|\1|p" | head -1)" ] && { echo "kept $s: holds a worktree"; continue; }
   stale "$s" && gone "$s"
 done

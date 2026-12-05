@@ -17,6 +17,7 @@ case $kind in run) tpl=runner-brief.md ;; *) tpl=$kind-brief.md ;; esac
 tpl=$(dirname "$0")/../assets/$tpl
 [ -r "$tpl" ] || { echo "new-brief: no template $tpl" >&2; exit 1; }
 mkdir -p "$ORCH_COORD" "$ORCH_WORK/$task"
+touch "$ORCH_WORK/$task/.orch-scratch"   # marks it as task scratch: only marked dirs are ever swept (end-task.sh)
 brief=$ORCH_COORD/$task-$kind-brief.md
 [ -e "$brief" ] && { echo "new-brief: $brief exists" >&2; exit 1; }
 branch=$ORCH_BRANCH_PREFIX$task

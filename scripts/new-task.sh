@@ -12,6 +12,7 @@ wt=$ORCH_WORKTREES/$task; branch=$ORCH_BRANCH_PREFIX$task
 # render it first, so a missing RULES.md stops the script before it makes a worktree
 rules=$("$(dirname "$0")/brief-rules.sh")
 mkdir -p "$ORCH_WORKTREES" "$ORCH_WORK/$task" "$ORCH_COORD"
+touch "$ORCH_WORK/$task/.orch-scratch"   # marks it as task scratch: only marked dirs are ever swept (end-task.sh)
 git -C "$ORCH_REPO" worktree add -q -b "$branch" "$wt" "$base"
 brief=$ORCH_COORD/$task-brief.md
 agent_rules=$(cd "$(dirname "$0")/.." && pwd)/references/agent-rules.md
