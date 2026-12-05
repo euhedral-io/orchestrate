@@ -44,10 +44,15 @@ fi
 # keeps a scratch dir. Merged is judged against the remote, since the local integration branch is not kept current:
 # ORCH_REMOTE (default the remote of the integration branch's upstream).
 remote=${ORCH_REMOTE:-$( { git -C "$ORCH_REPO" rev-parse --abbrev-ref "$ORCH_INTEGRATION_BRANCH@{u}" 2>/dev/null || true; } | cut -d/ -f1)}
-[ -n "$remote" ] || echo "sweep: no ORCH_REMOTE and no upstream for $ORCH_INTEGRATION_BRANCH; trying origin" >&2
-git -C "$ORCH_REPO" fetch --quiet --prune "${remote:-origin}" 2>/dev/null || echo "sweep: fetch of ${remote:-origin} failed; judging against the last fetch" >&2
-int_ref=${remote:-origin}/$ORCH_INTEGRATION_BRANCH
-git -C "$ORCH_REPO" rev-parse -q --verify "refs/remotes/$int_ref" >/dev/null || int_ref=$ORCH_INTEGRATION_BRANCH
+# Without a known remote nothing can be judged merged (a guessed one may be a stale mirror): no sweep.
+sweep=1
+if [ -z "$remote" ]; then
+  echo "sweep: skipped: set ORCH_REMOTE (the remote that holds the integration branch), or give $ORCH_INTEGRATION_BRANCH an upstream" >&2; sweep=0
+elif ! git -C "$ORCH_REPO" fetch --quiet --prune "$remote" 2>/dev/null; then
+  echo "sweep: skipped: fetch of $remote failed" >&2; sweep=0
+fi
+int_ref=$remote/$ORCH_INTEGRATION_BRANCH
+[ "$sweep" = 0 ] || git -C "$ORCH_REPO" rev-parse -q --verify "refs/remotes/$int_ref" >/dev/null || { echo "sweep: skipped: no $int_ref" >&2; sweep=0; }
 g() { git -C "$ORCH_REPO" "$@"; }
 merged() { g merge-base --is-ancestor "$1" "$int_ref" 2>/dev/null; }
 # A branch has work of its own once it moved from where it was made (its oldest reflog entry). A fresh branch has
@@ -62,14 +67,19 @@ branch_done() { moved "$1" && merged "refs/heads/$1"; }
 clean() { [ -z "$(git -C "$1" status --porcelain --untracked-files=no 2>/dev/null)" ]; }
 live_wt() { [ -d "$1" ] && ! grep -qxF "$1" <<<"$removed_wts"; }
 # done_branch BRANCH: the work on BRANCH is finished: merged, or the branch is gone (its task was ended).
-done_branch() { if g rev-parse -q --verify "refs/heads/$1" >/dev/null; then branch_done "$1"; else return 0; fi; }
-# Worktrees: a task worktree goes once its branch is done; a detached checkout (a review's or a gate's) once its
-# commit is merged. Never one with uncommitted changes or untracked files (no --force here).
-while IFS=$'\t' read -r w h b; do
-  [ -n "$w" ] && [ -d "$w" ] || continue
+done_branch() {
+  if g rev-parse -q --verify "refs/heads/$1" >/dev/null; then branch_done "$1"
+  elif g rev-parse -q --verify "refs/remotes/$remote/$1" >/dev/null; then merged "refs/remotes/$remote/$1"
+  else return 0; fi
+}
+# Worktrees: a task worktree goes once its branch is done. A detached checkout (a job's, a review's or a gate's)
+# never goes on its own commit, which may well be the integration head a running job works from; it goes only with
+# its done scratch dir (below). Never one with uncommitted changes or untracked files (no --force here).
+[ "$sweep" = 1 ] && while IFS=$'\t' read -r w h b; do
+  [ -n "$w" ] && [ -d "$w" ] && [ -n "$b" ] || continue
   [ "$w" = "$ORCH_REPO" ] || [ "$w" = "$ORCH_INTEGRATION_WORKTREE" ] && continue
   case $w in "$ORCH_WORKTREES"/* | "$ORCH_WORK"/* | "$ORCH_TASK_SCRATCH"/*) ;; *) continue ;; esac
-  if [ -n "$b" ]; then branch_done "${b#refs/heads/}" || continue; else merged "$h" || continue; fi
+  branch_done "${b#refs/heads/}" || continue
   clean "$w" || { echo "kept worktree $w: uncommitted changes"; continue; }
   [ -z "$(git -C "$w" status --porcelain 2>/dev/null)" ] || { echo "kept worktree $w: untracked files"; continue; }
   x g worktree remove "$w" && echo "${W}removed worktree $w (merged)" && removed_wts+="$w"$'\n'
@@ -81,6 +91,24 @@ done < <(g worktree list --porcelain | awk '/^worktree /{w=substr($0,10)} /^HEAD
 # the folder's name).
 [ "$unmarked" = 1 ] && echo "sweep-unmarked: every folder in $ORCH_WORK whose task is done goes, marked or not, except coord, targets and .orch-keep ones" >&2
 roots=("$ORCH_WORK"); [ "$ORCH_TASK_SCRATCH" != "$ORCH_WORK" ] && roots+=("$ORCH_TASK_SCRATCH")
+if [ "$sweep" = 1 ]; then
+# Briefs (<task>-brief.md, <task>-<review|run|design>-brief.md in the coord dir) of tasks that are done. The task's
+# scratch marker says which branch (an empty one, a branchless job, waits for end-task.sh <job>); with no marker, only
+# a branch <prefix><task> that still exists and is merged says so. A brief that matches neither (a relaunch brief
+# under another name, a hand-written one) is kept. Run before the scratch dirs go, while their markers are there.
+for f in "$ORCH_COORD"/*-brief.md; do
+  [ -f "$f" ] || continue
+  n=$(basename "$f" -brief.md); n=${n%-review}; n=${n%-run}; n=${n%-design}
+  live_wt "$ORCH_WORKTREES/$n" && continue
+  br=$ORCH_BRANCH_PREFIX$n; m=""
+  for r in "${roots[@]}"; do [ -e "$r/$n/.orch-scratch" ] && { m=$r/$n/.orch-scratch; break; }; done
+  if [ -n "$m" ]; then
+    br=$(head -1 "$m"); [ -n "$br" ] || continue
+  elif ! g rev-parse -q --verify "refs/heads/$br" >/dev/null && ! g rev-parse -q --verify "refs/remotes/$remote/$br" >/dev/null; then
+    continue
+  fi
+  done_branch "$br" && gone "$f"
+done
 for r in "${roots[@]}"; do
   for s in "$r"/*/; do
     [ -d "$s" ] || continue
@@ -107,8 +135,9 @@ for r in "${roots[@]}"; do
     [ "$keep" = 0 ] && gone "$s"
   done
 done
+fi
 # Task branches with no worktree whose work is merged.
-g for-each-ref --format='%(refname:short)' "refs/heads/$ORCH_BRANCH_PREFIX" | while read -r b; do
+[ "$sweep" = 1 ] && g for-each-ref --format='%(refname:short)' "refs/heads/$ORCH_BRANCH_PREFIX" | while read -r b; do
   [ -n "$b" ] && [ "$b" != "$ORCH_BRANCH_PREFIX$task" ] || continue
   # Skip a branch still checked out in a worktree this run kept (git refuses to delete it anyway).
   bw=$(g worktree list --porcelain | awk -v r="branch refs/heads/$b" '/^worktree /{w=substr($0,10)} $0==r{print w}')
@@ -130,18 +159,6 @@ if [ -n "$task" ]; then
   for d in "$ORCH_WORK/$task" "$ORCH_TASK_SCRATCH/$task" "$ORCH_TASK_SCRATCH/review-$task"; do [ -e "$d" ] && gone "$d"; done
   for f in "$ORCH_COORD/$task-brief.md" "$ORCH_COORD/$task"-{review,run,design}-brief.md; do [ -e "$f" ] && gone "$f"; done
 fi
-# Briefs (<task>-brief.md, <task>-<review|run|design>-brief.md in the coord dir) of tasks that are done: the task's
-# scratch marker says which branch (an empty one, a branchless job, waits for end-task.sh <job>); with no marker the
-# branch is <prefix><task>.
-for f in "$ORCH_COORD"/*-brief.md; do
-  [ -f "$f" ] || continue
-  n=$(basename "$f" -brief.md); n=${n%-review}; n=${n%-run}; n=${n%-design}
-  live_wt "$ORCH_WORKTREES/$n" && continue
-  br=$ORCH_BRANCH_PREFIX$n; m=""
-  for r in "${roots[@]}"; do [ -e "$r/$n/.orch-scratch" ] && { m=$r/$n/.orch-scratch; break; }; done
-  if [ -n "$m" ]; then br=$(head -1 "$m"); [ -n "$br" ] || continue; fi
-  done_branch "$br" && gone "$f"
-done
 # Build targets: the task's own and every <task>-* beside it (revert copies, base builds), unless the name
 # belongs to another live task (its worktree is still there, e.g. ending "attn" keeps "attn-next-main").
 live() { local w n; for w in "$ORCH_WORKTREES"/*; do n=$(basename "$w"); live_wt "$w" && [ "$n" != "$task" ] && { [ "$1" = "$n" ] || [[ $1 == "$n"-* ]]; } && return 0; done; return 1; }
