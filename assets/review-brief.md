@@ -1,4 +1,4 @@
-{{PROJECT}}: **code review of `{{BRANCH}}`** (`{{BASE}}..{{HEAD}}`). Agent name `{{AGENT}}`. This brief is also at `{{BRIEF}}`: re-read it (the project's rules are at its end) after a context compaction. Your own worktree if you build (never the implementer's); defer findings as Gitea issues with the footer line ``- created-by: `{{AGENT}}` ``. Read the diff with `git fetch gitea && git diff gitea/{{BASE}}..gitea/{{BRANCH}}`. Review the code, not the claims.
+{{PROJECT}}: **code review of `{{BRANCH}}`** (`{{BASE}}..{{HEAD}}`). Agent name `{{AGENT}}`. Scratch: `{{SCRATCH}}` (your worktree, if you build, goes inside it). This brief is also at `{{BRIEF}}`: re-read it (the project's rules are at its end) after a context compaction. Your own worktree if you build (never the implementer's); defer findings as Gitea issues with the footer line ``- created-by: `{{AGENT}}` ``. Read the diff with `git fetch gitea && git diff gitea/{{BASE}}..gitea/{{BRANCH}}`. Review the code, not the claims.
 
 **Scope:** user-visible correctness (crashes, hangs, leaks, wrong output, lost work, a dropped guarantee) and the project's binding rules. Not micro-optimization.
 

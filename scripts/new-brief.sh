@@ -16,13 +16,18 @@ case $kind in review | run | design) ;; *) echo "new-brief: kind must be review,
 case $kind in run) tpl=runner-brief.md ;; *) tpl=$kind-brief.md ;; esac
 tpl=$(dirname "$0")/../assets/$tpl
 [ -r "$tpl" ] || { echo "new-brief: no template $tpl" >&2; exit 1; }
-mkdir -p "$ORCH_COORD" "$ORCH_WORK/$task"
-touch "$ORCH_WORK/$task/.orch-scratch"   # marks it as task scratch: only marked dirs are ever swept (end-task.sh)
+case $kind in review) scratch=$ORCH_TASK_SCRATCH/review-$task ;; *) scratch=$ORCH_TASK_SCRATCH/$task ;; esac
+mkdir -p "$ORCH_COORD" "$scratch"
+# Marks it as task scratch (only marked dirs are ever swept by end-task.sh). A review's names the reviewed branch, so
+# it goes when that merges; a job's keeps the branch new-task.sh wrote, or stays empty for a job with no branch,
+# which end-task.sh <task> removes.
+if [ "$kind" = review ]; then printf '%s\n' "$ORCH_BRANCH_PREFIX$task" > "$scratch/.orch-scratch"
+elif [ ! -e "$scratch/.orch-scratch" ]; then : > "$scratch/.orch-scratch"; fi
 brief=$ORCH_COORD/$task-$kind-brief.md
 [ -e "$brief" ] && { echo "new-brief: $brief exists" >&2; exit 1; }
 branch=$ORCH_BRANCH_PREFIX$task
 rules=$("$(dirname "$0")/brief-rules.sh")
 orch_fill "$tpl" "TASK=$task" "BRANCH=$branch" "BASE=$ORCH_INTEGRATION_BRANCH" "HEAD=${head:-$branch}" \
-  "WORKTREE=$ORCH_WORKTREES/$task" "SCRATCH=$ORCH_WORK/$task" "TARGET=$ORCH_TARGETS/$task" \
+  "WORKTREE=$ORCH_WORKTREES/$task" "SCRATCH=$scratch" "TARGET=$ORCH_TARGETS/$task" \
   "AGENT=$kind-$task-$ORCH_AGENT_SUFFIX" "PROJECT=$ORCH_PROJECT" "BRIEF=$brief" "PROJECT_RULES=$rules" > "$brief"
 echo "$brief"

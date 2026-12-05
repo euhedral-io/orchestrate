@@ -11,14 +11,16 @@ wt=$ORCH_WORKTREES/$task; branch=$ORCH_BRANCH_PREFIX$task
 # the brief ends with the project's rules block (the shared orch-* agent types carry only the general rules);
 # render it first, so a missing RULES.md stops the script before it makes a worktree
 rules=$("$(dirname "$0")/brief-rules.sh")
-mkdir -p "$ORCH_WORKTREES" "$ORCH_WORK/$task" "$ORCH_COORD"
-touch "$ORCH_WORK/$task/.orch-scratch"   # marks it as task scratch: only marked dirs are ever swept (end-task.sh)
+scratch=$ORCH_TASK_SCRATCH/$task
+mkdir -p "$ORCH_WORKTREES" "$scratch" "$ORCH_COORD"
+# Marks it as task scratch (only marked dirs are ever swept by end-task.sh), naming the branch whose merge ends it.
+printf '%s\n' "$branch" > "$scratch/.orch-scratch"
 git -C "$ORCH_REPO" worktree add -q -b "$branch" "$wt" "$base"
 brief=$ORCH_COORD/$task-brief.md
 agent_rules=$(cd "$(dirname "$0")/.." && pwd)/references/agent-rules.md
 if [ ! -e "$brief" ]; then
   orch_fill "$(dirname "$0")/../assets/brief.md" "TASK=$task" "BRANCH=$branch" "BASE=$base" "WORKTREE=$wt" \
-    "SCRATCH=$ORCH_WORK/$task" "TARGET=$ORCH_TARGETS/$task" "AGENT=$task-$ORCH_AGENT_SUFFIX" "PROJECT=$ORCH_PROJECT" \
+    "SCRATCH=$scratch" "TARGET=$ORCH_TARGETS/$task" "AGENT=$task-$ORCH_AGENT_SUFFIX" "PROJECT=$ORCH_PROJECT" \
     "BRIEF=$brief" "AGENT_RULES=$agent_rules" "PROJECT_RULES=$rules" > "$brief"
 fi
-printf 'worktree %s on %s at %s\nscratch  %s\ntarget   %s\nagent    %s\nbrief    %s\n' "$wt" "$branch" "$base" "$ORCH_WORK/$task" "$ORCH_TARGETS/$task" "$task-$ORCH_AGENT_SUFFIX" "$brief"
+printf 'worktree %s on %s at %s\nscratch  %s\ntarget   %s\nagent    %s\nbrief    %s\n' "$wt" "$branch" "$base" "$scratch" "$ORCH_TARGETS/$task" "$task-$ORCH_AGENT_SUFFIX" "$brief"
