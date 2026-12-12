@@ -1,7 +1,7 @@
 #!/bin/bash -p
-# Tests of pr-open, pr-wait, pr-merge, pr-land and job-log against a loopback stub of the Gitea API (forge_stub.py).
+# Tests of pr-open, pr-wait, pr-merge, pr-land, job-log and pr-branches against a loopback stub of the Gitea API (forge_stub.py).
 #
-#   run.sh [GROUP]...        groups: lib open wait merge land joblog sens envself (default: all)
+#   run.sh [GROUP]...        groups: lib open wait merge land joblog branches sens envself (default: all)
 #
 # No test sleeps or reaches a real forge. Each case starts the stub on a free port (the port comes back
 # through a named pipe), runs a script with a made-up token in a temp env file (FORGE_ENV_FILE, mode 0600)
@@ -2180,6 +2180,35 @@ g_joblog() {
 # jq shim's failure switch, the retry bound, BASH_ENV). envself runs them in a nested suite whose caller has
 # exported junk for every one of those names, and in this suite the child environment is compared with the
 # allowlist.
+g_branches() {
+  case_ "pr-branches prints the head and base branch of every open PR and nothing of a closed one"
+  jq -n --arg sha "$SHA" --arg ctx "$CTX" "$BASE"' | .prs["8"]={title:"Stacked (#13)",state:"open",head_sha:$sha,head_ref:"stack",base_ref:"feat"}
+    | .prs["9"]={title:"Old (#14)",state:"closed",head_sha:$sha,head_ref:"gone",base_ref:"main"}' >"$W/scn.json"; start
+  run pr-branches o/r; expect_rc 0
+  [ "$(sort "$W/out" | tr '\n' ' ')" = "feat feat main stack " ] && ok || bad "branches: $(tr '\n' ' ' <"$W/out")"
+  expect_not_in out "gone"; expect_in log "GET /api/v1/repos/o/r/pulls?state=open&page=1"
+  fin
+
+  case_ "pr-branches reads every page of the open PRs"
+  jq -n --arg sha "$SHA" --arg ctx "$CTX" "$BASE"' | .cap=1 | .prs["8"]={title:"B (#13)",state:"open",head_sha:$sha,head_ref:"b2",base_ref:"main"}
+    | .prs["9"]={title:"C (#14)",state:"open",head_sha:$sha,head_ref:"c3",base_ref:"main"}' >"$W/scn.json"; start
+  run pr-branches o/r; expect_rc 0
+  [ "$(sort -u "$W/out" | tr '\n' ' ')" = "b2 c3 feat main " ] && ok || bad "branches: $(tr '\n' ' ' <"$W/out")"
+  expect_in log "pulls?state=open&page=3"
+  fin
+
+  case_ "pr-branches: no open PR prints nothing; a forge error exits 1; a bad repo exits 2 without a request"
+  jq -n --arg sha "$SHA" --arg ctx "$CTX" "$BASE"' | .prs["7"].state="closed"' >"$W/scn.json"; start
+  run pr-branches o/r; expect_rc 0; [ ! -s "$W/out" ] && ok || bad "printed: $(cat "$W/out")"
+  fin
+  jq -n --arg sha "$SHA" --arg ctx "$CTX" "$BASE"' | .fail=[{match:"GET .*/pulls$",code:500,message:"down"}]' >"$W/scn.json"; start
+  run pr-branches o/r; expect_rc 1; expect_in err "HTTP 500"; [ ! -s "$W/out" ] && ok || bad "printed on an error"
+  fin
+  jq -n --arg sha "$SHA" --arg ctx "$CTX" "$BASE" >"$W/scn.json"; start
+  run pr-branches bad; expect_rc 2; expect_no_request
+  fin
+}
+
 g_sens() {
   local line name bad_names
   case_ "a script under test gets exactly the allowlisted environment"
@@ -2262,10 +2291,10 @@ g_envself() {
 }
 
 groups=("$@")
-[ ${#groups[@]} -gt 0 ] || groups=(lib open wait merge land joblog sens envself)
+[ ${#groups[@]} -gt 0 ] || groups=(lib open wait merge land joblog branches sens envself)
 for g in "${groups[@]}"; do
   case $g in
-    lib) g_lib ;; open) g_open ;; wait) g_wait ;; merge) g_merge ;; land) g_land ;; joblog) g_joblog ;; sens) g_sens ;; envself) g_envself ;;
+    lib) g_lib ;; open) g_open ;; wait) g_wait ;; merge) g_merge ;; land) g_land ;; joblog) g_joblog ;; branches) g_branches ;; sens) g_sens ;; envself) g_envself ;;
     *) echo "run.sh: unknown group $g" >&2; exit 2 ;;
   esac
 done

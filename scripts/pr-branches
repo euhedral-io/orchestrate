@@ -1,0 +1,51 @@
+#!/bin/bash -p
+# Print the branches the open pull requests of a repo use, one per line: each PR's head branch and its base
+# branch (a branch may appear more than once).
+#
+#   pr-branches OWNER/REPO
+#
+# end-task.sh reads it before it deletes a merged branch on the forge: a branch an open PR still uses, as head
+# or as base (a stack's lower branch), is kept. Nothing is changed on the forge.
+#
+# Environment: FORGE_URL (else the first line of ~/.config/forge/url); the token is read from key
+# GITEA_AGENTS_TOKEN of ~/gitea/.env (FORGE_ENV_FILE replaces the path; for the tests only; the file
+# must be a regular file of yours with mode 0600 or 0400). Needs jq and curl 7.84 or newer on PATH.
+# Runs under /bin/bash -p, which imports no shell function from the environment and ignores BASH_ENV and
+# SHELLOPTS; started as "bash pr-branches" or "sh pr-branches" it runs itself again that way. Refuses to run
+# under xtrace (bash -x). Exit 0: the list was printed (it may be empty); 1: the forge could not be read; 2:
+# usage, or the setup refused (see forge-lib.sh).
+
+# Privileged mode (bash -p): see pr-open.
+case $- in
+  *p*) ;;
+  *)
+    case $- in *x*) echo "pr-branches: refusing to run with xtrace (set -x): it would print the token" >&2; exit 2 ;; esac
+    # shellcheck disable=SC2093  # the lines after exec run only when it did not happen
+    case ${_FORGE_REEXEC-} in '') _FORGE_REEXEC=1 exec /bin/bash -p -- "$0" "$@" ;; esac
+    _forge_stop=
+    : "${_forge_stop:?pr-branches must run under /bin/bash -p and could not run itself again under it}"
+    ;;
+esac
+unset _FORGE_REEXEC
+set -euo pipefail
+PROG="pr-branches"
+_self=$(readlink -f -- "${BASH_SOURCE[0]}")
+# shellcheck source=forge-lib.sh
+. "${_self%/*}/forge-lib.sh"
+
+declare -a pos=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) sed -n '2,${/^#/!q;s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
+    -*) die 2 "unknown argument: $1" ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+[ "${#pos[@]}" = 1 ] || die 2 "expected exactly one OWNER/REPO (see --help)"
+repo=${pos[0]}
+is_repo "$repo" || die 2 "the repo must be OWNER/REPO"
+
+forge_init
+prs=$(get_all "/repos/$repo/pulls?state=open")
+jq -r '.[] | (.head.ref // empty), (.base.ref // empty)' <<<"$prs"
+forge_exit 0

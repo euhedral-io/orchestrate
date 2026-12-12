@@ -62,6 +62,7 @@ The scenario (JSON) holds:
   pull_ref_seq      [sha, ..]: GET /git/refs/pull/<n>/head answers [{ref, object:{sha}}] with the entry of the k-th read (the
                     last repeats); without it the sha is the PR's head_sha (the ref has caught up)
   cap               page size cap (default 50)
+  GET /pulls?state= lists the prs of that state (default open; all: every one), paged
 """
 import json, os, re, socket, sys, urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -197,6 +198,10 @@ class H(BaseHTTPRequestHandler):
         rest = m.group(3)
         if method == "GET" and rest == "/labels":
             return self.send(200, page(S.get("labels", []), q))
+        if method == "GET" and rest == "/pulls":
+            st = q.get("state", ["open"])[0]
+            rows = [self.pr_json(n) for n in S["prs"] if st == "all" or S["prs"][n].get("state", "open") == st]
+            return self.send(200, page(rows, q))
         if method == "POST" and rest == "/pulls":
             state["next_pr"] += 1
             return self.send(201, {"number": state["next_pr"], "html_url": "http://stub/pulls/%d" % state["next_pr"]})
