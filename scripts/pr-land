@@ -230,24 +230,45 @@ report_reds() {
   done
   report_job_errors || true
 }
-# report_job_errors: for this land's run, the "::error::" lines of the log of each job that did not succeed, under the job's name
-# (a failing check prints one before it cancels the run, and a cancelled run shows every job as cancelled). Report only: it
-# changes nothing and never fails; a job list or log that cannot be read is named in one line and the others go on.
+# report_job_errors: for this land's run, each job that did not succeed is named. A job whose log has an error line ("##[error]",
+# the act runner's form, or "::error::") is printed first: its step (the last "Run ..." group before the error line), up to 3
+# lines before the error line, and its "::error::" lines. The other jobs (cancelled, or a log that is a 404: not started) are
+# one summary line. A log that cannot be read otherwise is named in one line. Timestamps are stripped from the lines shown.
+# Report only: it changes nothing and never fails; a job list or log that cannot be read is named and the others go on.
 report_job_errors() {
   [ -n "$own_run" ] || return 0
   api_raw GET "/repos/$repo/actions/runs/$own_run/jobs?limit=50"
   if [[ $API_CODE != 2* ]]; then echo "$PROG: cannot list the jobs of run $own_run to name the failed checks: ${API_CODE:-no answer}" >&2; return 0; fi
-  local jobs id name n=0 errs
+  local jobs id name n=0 errs log ln step ctx joined q first="" later="" quiet=()
   jobs=$(jq -r '.jobs // [] | .[] | select((.conclusion // "") != "success" and (.conclusion // "") != "skipped") | "\(.id)\t\(.name // "")"' <<<"$API_BODY" 2>/dev/null) || { echo "$PROG: the job list of run $own_run is not readable" >&2; return 0; }
   while IFS=$'\t' read -r id name; do
     [[ $id =~ ^[0-9]+$ ]] || continue
     n=$((n + 1)); [ "$n" -le 40 ] || break
     name=$(printf '%s' "$name" | tr -d '\000-\037' | head -c 120)
     api_raw GET "/repos/$repo/actions/jobs/$id/logs"
-    if [[ $API_CODE != 2* ]]; then echo "  job '$name': log not read (${API_CODE:-no answer})" >&2; continue; fi
-    errs=$(printf '%s\n' "$API_BODY" | tr -d '\r' | grep -a -F '::error::' | head -n 5 | cut -c1-300 | tr -d '\000-\010\013-\037') || true
-    [ -z "$errs" ] || printf "  job '%s':\n%s\n" "$name" "$(sed 's/^/    /' <<<"$errs")" >&2
+    if [[ $API_CODE == 404 ]]; then quiet+=("$name"); continue; fi
+    if [[ $API_CODE != 2* ]]; then later+="  job '$name': log not read (${API_CODE:-no answer})"$'\n'; continue; fi
+    log=$(printf '%s\n' "$API_BODY" | tr -d '\r')
+    errs=$(grep -a -F '::error::' <<<"$log" | head -n 5 | cut -c1-300 | tr -d '\000-\010\013-\037') || true
+    ln=$(grep -a -n -F '##[error]' <<<"$log" | head -n 1 | cut -d: -f1) || true
+    if [ -z "$ln" ] && [ -z "$errs" ]; then quiet+=("$name"); continue; fi
+    first+="  job '$name':"$'\n'
+    if [ -n "$ln" ]; then
+      step=$(head -n "$ln" <<<"$log" | grep -a -F '::group::Run ' | tail -n 1 | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //; s/^::group:://' | tr -d '\000-\010\013-\037' | cut -c1-200) || true
+      first+="    step: ${step:-(no step named before the error)}"$'\n'
+      ctx=$(head -n $((ln - 1)) <<<"$log" | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' | grep -a -v '^[[:space:]]*$' | tail -n 3 | cut -c1-300 | tr -d '\000-\010\013-\037') || true
+      [ -z "$ctx" ] || first+="    ${ctx//$'\n'/$'\n    '}"$'\n'
+    fi
+    [ -z "$errs" ] || first+="    ${errs//$'\n'/$'\n    '}"$'\n'
   done <<<"$jobs"
+  [ -z "$first" ] || printf '%s' "$first" >&2
+  [ -z "$later" ] || printf '%s' "$later" >&2
+  if [ "${#quiet[@]}" -gt 0 ]; then
+    joined=""
+    for q in "${quiet[@]:0:10}"; do joined+="${joined:+, }$q"; done
+    [ "${#quiet[@]}" -le 10 ] || joined+=", and $((${#quiet[@]} - 10)) more"
+    echo "  ${#quiet[@]} other jobs cancelled or not started: $joined" >&2
+  fi
   return 0
 }
 
