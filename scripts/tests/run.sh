@@ -1695,8 +1695,22 @@ g_land() {
     | .jobs={"1677":[{id:11,name:"chart",conclusion:"cancelled"},{id:12,name:"guards",conclusion:"cancelled"},{id:13,name:"lint",conclusion:"cancelled"},{id:14,name:"fine",conclusion:"success"}]}
     | .logs={"11":"step\n::error::forge-ci: the check scripts/test-chart.sh failed (1); the rest of the run is cancelled\n","12":"no error here\n"}'; start
   LC; expect_rc 1; expect_in err "aborted: CI is not green"; expect_in err "job 'chart':"
-  expect_in err "::error::forge-ci: the check scripts/test-chart.sh failed (1)"; expect_in err "job 'lint': log not read (404)"
-  expect_not_in err "job 'guards'"; expect_not_in err "job 'fine'"
+  expect_in err "::error::forge-ci: the check scripts/test-chart.sh failed (1)"; expect_in err "2 other jobs cancelled or not started: guards, lint"
+  expect_not_in err "job 'guards'"; expect_not_in err "job 'lint'"; expect_not_in err "job 'fine'"
+  expect_count "$LDEL" 1; expect_count "$MERGE7" 0
+  fin
+
+  case_ "pr-land: a red land names the failing step of the job whose log has the act runner's ##[error] line first, with its message; the cancelled jobs and a job with no log are one summary line"
+  lsc '.after_label["1"].statuses_by_sha[$s2]=[{id:2,context:$ctx,status:"failure",target_url:"http://ci.example/o/r/actions/runs/1677/jobs/21"}]
+    | .jobs={"1677":[{id:21,name:"build-contracts-test",conclusion:"failure"},{id:22,name:"lint",conclusion:"cancelled"},{id:23,name:"chart",conclusion:"cancelled"},{id:24,name:"never",conclusion:"cancelled"}]}
+    | .logs={"21":"2026-12-15T23:20:31.0748357Z ::group::Run build/scripts/check-repo.sh --names --skip-c7 .\n2026-12-15T23:20:31.9001234Z check-repo: reading build/CONTRACTS.md\n2026-12-15T23:20:32.6278495Z check-repo: .: C12 build/CONTRACTS.md:141: names ci, which this repo does not depend on\n2026-12-15T23:20:32.6508588Z ##[error]Process completed with exit code 1.\n",
+             "22":"2026-12-15T23:20:32.7000000Z Job cancelled\n","23":"2026-12-15T23:20:32.7100000Z Job cancelled\n"}'; start
+  LC; expect_rc 1; expect_in err "aborted: CI is not green"; expect_in err "job 'build-contracts-test':"
+  expect_in err "step: Run build/scripts/check-repo.sh --names --skip-c7 ."
+  [ "$(grep -cF -- 'Run build/scripts/check-repo.sh' "$W/err")" = 1 ] && ok || bad "the step is not printed exactly once: $(grep -F -- 'Run build/scripts/check-repo.sh' "$W/err" | head -c 300)"
+  expect_in err "check-repo: .: C12 build/CONTRACTS.md:141: names ci, which this repo does not depend on"
+  expect_in err "3 other jobs cancelled or not started: lint, chart, never"
+  expect_not_in err "job 'lint'"; expect_not_in err "job 'chart'"; expect_not_in err "job 'never'"; expect_not_in err "2026-12-15T23:20"
   expect_count "$LDEL" 1; expect_count "$MERGE7" 0
   fin
 
