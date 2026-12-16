@@ -1707,6 +1707,7 @@ g_land() {
              "22":"2026-12-15T23:20:32.7000000Z Job cancelled\n","23":"2026-12-15T23:20:32.7100000Z Job cancelled\n"}'; start
   LC; expect_rc 1; expect_in err "aborted: CI is not green"; expect_in err "job 'build-contracts-test':"
   expect_in err "step: Run build/scripts/check-repo.sh --names --skip-c7 ."
+  [ "$(grep -cF -- 'Run build/scripts/check-repo.sh' "$W/err")" = 1 ] && ok || bad "the step is not printed exactly once: $(grep -F -- 'Run build/scripts/check-repo.sh' "$W/err" | head -c 300)"
   expect_in err "check-repo: .: C12 build/CONTRACTS.md:141: names ci, which this repo does not depend on"
   expect_in err "3 other jobs cancelled or not started: lint, chart, never"
   expect_not_in err "job 'lint'"; expect_not_in err "job 'chart'"; expect_not_in err "job 'never'"; expect_not_in err "2026-12-15T23:20"

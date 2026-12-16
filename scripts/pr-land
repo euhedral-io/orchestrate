@@ -256,7 +256,7 @@ report_job_errors() {
     if [ -n "$ln" ]; then
       step=$(head -n "$ln" <<<"$log" | grep -a -F '::group::Run ' | tail -n 1 | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //; s/^::group:://' | tr -d '\000-\010\013-\037' | cut -c1-200) || true
       first+="    step: ${step:-(no step named before the error)}"$'\n'
-      ctx=$(head -n $((ln - 1)) <<<"$log" | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' | grep -a -v '^[[:space:]]*$' | tail -n 3 | cut -c1-300 | tr -d '\000-\010\013-\037') || true
+      ctx=$(head -n $((ln - 1)) <<<"$log" | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' | grep -a -v -e '^[[:space:]]*$' -e '::group::' -e '::endgroup::' | tail -n 3 | cut -c1-300 | tr -d '\000-\010\013-\037') || true
       [ -z "$ctx" ] || first+="    ${ctx//$'\n'/$'\n    '}"$'\n'
     fi
     [ -z "$errs" ] || first+="    ${errs//$'\n'/$'\n    '}"$'\n'
