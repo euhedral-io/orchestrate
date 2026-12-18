@@ -24,6 +24,6 @@ If your harness did not load the general agent rules into your system prompt (e.
 Issues <references> are claimed in your name by the coordinator.
 
 ## Report
-The head; what changed and what owns what now; the tests and which fail on the old code; the local checks and their results; which gate runs the change most needs at the merge; anything deferred, with the issue references.
+The head; what changed and what owns what now; the tests and which fail on the old code; the local checks and their results; which gate runs the change most needs at the merge; anything deferred, with file:line, scenario and fix.
 
 {{PROJECT_RULES}}
